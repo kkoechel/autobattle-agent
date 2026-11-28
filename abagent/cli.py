@@ -3311,7 +3311,7 @@ def cmd_explore(args, api: Api) -> int:
     # change -- which is why four of six decks sat on the bare default while
     # the logs showed eight adoptions in five days.
     from . import plans as _plans
-    best.plan = _plans.carry_over(state.get("best_plan") or {}, best.plan)
+    best.plan = _plans.carry_over(state.get("best_plan") or {}, best.plan, best.cards)
     best.cards, best.plan = install(slot_id, nm, best.cards, best.plan)
     tried.setdefault(nm, {})["screen_wins"] = round(w, 1)
     seen_ids.add(ident(best))
