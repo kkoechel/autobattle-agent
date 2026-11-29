@@ -108,35 +108,51 @@ object Castable {
      * purpose: combat is turn step 6c, the play phase is step 5, and both
      * players' tallies reset at the next turn start -- so nothing in combat
      * can ever open a "this turn" gate.
+     *
+     * v4.74: `pay_and` is counted wherever a payment could tally, because its
+     * `pay` is a whole cost object in this vocabulary and resolving which key
+     * it carries is not worth it -- over-counted on purpose, which can only
+     * HIDE a dead card and never invent one. The new cost keys feed the tally
+     * of the effect each reuses: `poison` -> gain_poison (and life_lost too,
+     * since poison ticks for damage), `mill` -> mill_self, `exile_library` ->
+     * cards_exiled.
      */
     private val SELF_TALLY = mapOf(
         "life_gained" to Spec(effects = setOf("gain_life")),
         "honor_gained" to Spec(effects = setOf("gain_honor")),
-        "honor_lost" to Spec(effects = setOf("lose_honor", "pay_honor_and"), costs = setOf("honor")),
+        "honor_lost" to Spec(
+            effects = setOf("lose_honor", "pay_honor_and", "pay_and"), costs = setOf("honor"),
+        ),
         "shields_gained" to Spec(effects = setOf("gain_shield")),
-        "poison_gained" to Spec(effects = setOf("gain_poison")),
+        "poison_gained" to Spec(
+            effects = setOf("gain_poison", "pay_and"), costs = setOf("poison"),
+        ),
         // The only tally site is remove_poison; turn-start decay is a bare
         // poison-- with no tally, so a deck cannot wait the gate out.
         "poison_cured" to Spec(effects = setOf("remove_poison"), requiresStat = "poison"),
         "cards_recycled" to Spec(
-            effects = setOf("shuffle_discard_to_library", "recycle_self", "recycle_and"),
+            effects = setOf("shuffle_discard_to_library", "recycle_self", "recycle_and",
+                "pay_and"),
             costs = setOf("recycle"), passives = setOf("reshuffle"),
         ),
-        "cards_milled" to Spec(effects = setOf("mill_self")),
+        "cards_milled" to Spec(effects = setOf("mill_self", "pay_and"), costs = setOf("mill")),
         "cards_exiled" to Spec(
             effects = setOf("exile_self_deck", "exile_self_hand", "exile_self_discard",
-                "exile_discard_and", "exile_tagged", "exile_deck_and_manifest"),
-            costs = setOf("exile_discard"), passives = setOf("gravecast"),
+                "exile_discard_and", "exile_tagged", "exile_deck_and_manifest", "pay_and"),
+            costs = setOf("exile_discard", "exile_library"), passives = setOf("gravecast"),
         ),
-        "cards_discarded" to Spec(effects = setOf("discard_self", "discard_and"), costs = setOf("discard")),
+        "cards_discarded" to Spec(
+            effects = setOf("discard_self", "discard_and", "pay_and"), costs = setOf("discard"),
+        ),
         // gain_poison belongs here too: poison ticks through dmgPlayer() at
         // the start of your NEXT turn, before you play.
         "life_lost" to Spec(
-            effects = setOf("deal_damage_to_self", "pay_life_and", "gain_poison"), costs = setOf("life"),
+            effects = setOf("deal_damage_to_self", "pay_life_and", "gain_poison", "pay_and"),
+            costs = setOf("life", "poison"),
         ),
         // toDiscardOrExile() tallies every permanent of yours that leaves play.
         "permanents_died" to Spec(
-            effects = setOf("sacrifice_and", "sacrifice_own_permanent", "destroy_self",
+            effects = setOf("sacrifice_and", "sacrifice_own_permanent", "pay_and", "destroy_self",
                 "destroy_tagged", "destroy_random_tagged", "destroy_target", "kill_target",
                 "destroy_permanents_by_cost", "deal_damage_to_permanents_by_cost",
                 "deal_damage_to_random_creature", "deal_damage_to_random_tagged",
@@ -156,11 +172,14 @@ object Castable {
      * were proofs here too until engine v4.58 added opponent_gain_honor and
      * opponent_gain_shield; three live cards carry the honor one, so a
      * self-honor gate is no longer dead in a deck that cannot gain honor.
+     *
+     * v4.74: a `pay_and` may pay with a gift_* key, which runs these same
+     * effects for the OPPONENT, so it is an opponent route for each of them.
      */
     private val OPP_TALLY = mapOf(
-        "life_gained" to setOf("opponent_gain_life"),
-        "honor_gained" to setOf("opponent_gain_honor"),
-        "shields_gained" to setOf("opponent_gain_shield"),
+        "life_gained" to setOf("opponent_gain_life", "pay_and"),
+        "honor_gained" to setOf("opponent_gain_honor", "pay_and"),
+        "shields_gained" to setOf("opponent_gain_shield", "pay_and"),
         "poison_gained" to setOf("poison_opponent"),
         "cards_milled" to setOf("mill_opponent"),
         "cards_exiled" to setOf("exile_opponent_deck", "exile_opponent_hand",
@@ -173,7 +192,7 @@ object Castable {
             "kill_target", "destroy_permanents_by_cost", "deal_damage_to_permanents_by_cost",
             "deal_damage_to_random_creature", "deal_damage_to_random_tagged",
             "deal_damage_to_tagged", "deal_damage_to_weakest_creature", "adjust_health"),
-        "cards_drawn" to setOf("opponent_draw_card"),
+        "cards_drawn" to setOf("opponent_draw_card", "pay_and"),
     )
 
     /**
@@ -182,11 +201,11 @@ object Castable {
      */
     private val STAT_GAIN = mapOf(
         "life" to Spec(effects = setOf("gain_life"), passives = setOf("lifelink"),
-            opp = setOf("opponent_gain_life")),
+            opp = setOf("opponent_gain_life", "pay_and")),
         "honor" to Spec(effects = setOf("gain_honor"), passives = setOf("honorlink"),
-            opp = setOf("opponent_gain_honor")),
+            opp = setOf("opponent_gain_honor", "pay_and")),
         "shields" to Spec(effects = setOf("gain_shield"), passives = setOf("shieldlink"),
-            opp = setOf("opponent_gain_shield")),
+            opp = setOf("opponent_gain_shield", "pay_and")),
         "poison" to Spec(effects = setOf("gain_poison"), opp = setOf("poison_opponent")),
     )
 
@@ -204,6 +223,18 @@ object Castable {
         var playSelf = false
         var gates: JSONArray? = null
         var cost: JSONObject? = null
+
+        /**
+         * v4.74's gravecast `pay`, which is a SECOND cost site and kept out
+         * of [cost] on purpose. A `pay` is paid only when the card is cast
+         * from the discard, INSTEAD of additional_cost, so folding it into
+         * the hand cost would invent a gate the card does not have -- "costs
+         * 5 Honor to play" is a verdict about casting from hand. What it
+         * SPENDS still tallies, though: a pay carrying sacrifice or mill
+         * produces permanents_died or cards_milled exactly as the same key in
+         * additional_cost would, so [producer] reads both.
+         */
+        var altCost: JSONObject? = null
     }
 
     private class Derived(
@@ -293,6 +324,18 @@ object Castable {
                     val v = p.opt(keys.next())
                     if (v is JSONObject || v is JSONArray) walk(v, "reactive", f)
                 }
+                // The union keeps the FIRST of a repeated key, as the PHP
+                // reference's `+=` does and the Python port's setdefault.
+                if (p.optString("type", "") == "gravecast") {
+                    p.optJSONObject("pay")?.let { pay ->
+                        val alt = f.altCost ?: JSONObject().also { f.altCost = it }
+                        val pk = pay.keys()
+                        while (pk.hasNext()) {
+                            val k = pk.next()
+                            if (!alt.has(k)) alt.put(k, pay.opt(k))
+                        }
+                    }
+                }
             }
         }
         f.cost?.opt("effect")?.let { walk(it, "pre", f) }
@@ -310,12 +353,35 @@ object Castable {
         return f
     }
 
+    /**
+     * Is a cost key actually CHARGED, by the reference's reckoning?
+     *
+     * PHP and Python both ask this with plain truthiness, and the values are
+     * not all numbers: v4.74's `sacrifice` can be an object carrying a count
+     * and tags. The first version of this file read `optInt(key, 0) != 0`,
+     * which is 0 for any object -- so a card that sacrifices to pay counted
+     * as no producer at all, and a producer this table cannot see is how a
+     * live card becomes a "dead" one. Mirrors Python: 0, false, "", {} and []
+     * are nothing owed; anything else is.
+     */
+    private fun owes(cost: JSONObject?, key: String): Boolean {
+        val v = cost?.opt(key) ?: return false
+        return when (v) {
+            is JSONObject -> v.length() > 0
+            is JSONArray -> v.length() > 0
+            is Boolean -> v
+            is Number -> v.toDouble() != 0.0
+            is String -> v.isNotEmpty()
+            else -> v !== JSONObject.NULL
+        }
+    }
+
     /** The name of a card in [others] that drives what [spec] lists, or null. */
     private fun producer(others: List<Pair<Int, Facts>>, spec: Spec, phase: String, cat: Catalogue): String? {
         for ((id, f) in others) {
             val bucket = if (phase == "pre") f.pre else f.any
             if (spec.effects.any { it in bucket }) return cat.name(id)
-            if (spec.costs.any { f.cost?.opt(it) != null && f.cost?.optInt(it, 0) != 0 }) return cat.name(id)
+            if (spec.costs.any { owes(f.cost, it) || owes(f.altCost, it) }) return cat.name(id)
             if (spec.passives.any { it in f.passives }) return cat.name(id)
         }
         return null
