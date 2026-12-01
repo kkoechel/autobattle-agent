@@ -2189,6 +2189,79 @@ def bank_is_live(entry: dict | None, rebank_after_h: float,
     return True, f"banked {age_h:.1f}h ago"
 
 
+def hold_and_refocus(state: dict, tried: dict, name: str, cards: list,
+                     plan: dict, keep_w: float, rebank_after: float,
+                     reason: str) -> None:
+    """Hold a deck, RECORD that holding was a decision, and leave a focus.
+
+    Both hold branches end up here, and until 2026-12-01 only one of them did
+    the two things below -- which is why pike went 134h and wren 77h without
+    either, while running a full scan every half hour.
+
+    RECORD IT. The health check asks whether the agent is still choosing, and
+    it has only `installed_at` and `held_at` to go on. Holding a good deck is
+    the whole purpose of these branches, so an unstamped hold reads as a
+    stall: 283 of the 311 hold decisions pike, wren and sable made between
+    2026-11-25 and 2026-12-01 were invisible to it, and sable passed only
+    because it happened to take the one branch that stamped.
+
+    LEAVE A FOCUS. Keeping a deck in the slot and DEVELOPING it are separate
+    decisions, and a deck freshly banked by refine_patience has just finished
+    its climb -- re-focusing that walks back into a loop the agent left. But
+    the bank is a MEASUREMENT and it ages, so an expired one is re-opened
+    rather than obeyed. Without this, a hold leaves focus=None, and the plan
+    sweep is gated on a focus: pike and wren sat at plan_field_idx 1 with zero
+    plan rounds in three days while flint, which had a focus, was at 7.
+
+    The trap it closes is inverted, which is why it survived so long: the
+    restore-and-focus branch fires only when the incumbent is BELOW
+    floor_frac * best_ever, so the better the deck in the slot, the more
+    completely its agent stopped developing it.
+    """
+    state["held_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+    state["held_reason"] = reason
+
+    live, why = bank_is_live(tried.get(name), rebank_after)
+    if live:
+        print(f"explore: '{name}' was banked after refinement ({why}); "
+              f"holding it to play and scanning again next cycle")
+        state["focus"] = None
+        return
+
+    # An EXPIRED bank is re-opened, and says so. The deck is already in the
+    # slot and already the best thing this agent has; the only question is
+    # whether it is allowed to get better.
+    reopened = (tried.get(name) or {}).get("refined_to")
+    if reopened is not None:
+        print(f"explore: '{name}' was banked at {reopened}W but the verdict "
+              f"expired ({why}); climbing it again")
+        tried[name].pop("refined_to", None)
+        tried[name].pop("banked_at", None)
+        state["tried"] = tried
+
+    # cli.py imports collections only inside the functions that use it, so
+    # this does the same rather than adding a module import for one line.
+    import collections as _collections
+    ctr = lambda a: sorted(_collections.Counter(a or []).items())
+    f = state.get("focus") or {}
+    if not f.get("cards") or ctr(f.get("cards")) != ctr(cards):
+        f = {"name": name, "cards": cards, "plan": plan,
+             "history": [], "screens": [], "stale": 0}
+    # stale is NOT reset for a focus we are only re-measuring: refine_patience
+    # is what eventually banks a deck that has stopped improving, and zeroing
+    # it here puts that out of reach.
+    f.update({"screen": round(keep_w, 1),
+              "screens": ((f.get("screens") or []) + [round(keep_w, 1)])[-12:]})
+    if reopened is not None:
+        # A re-opened bank gets a fresh patience budget. It was banked AT the
+        # patience limit, so carrying `stale` over would re-bank it on the
+        # very next cycle and the expiry would buy exactly one climb. This is
+        # the one case where zeroing it is right.
+        f["stale"] = 0
+    f.setdefault("stale", 0)
+    state["focus"] = f
+
+
 def cmd_explore(args, api: Api) -> int:
     """Generate archetypes and rotate the best into the Double Entry slot.
 
@@ -3184,6 +3257,28 @@ def cmd_explore(args, api: Api) -> int:
             print(f"explore: nothing new above the {floor:.1f}W floor — "
                   f"screened {len(ranked)} candidate(s), best {best_seen:.1f}W, "
                   f"{len(seen_ids)} already in history; holding")
+            # Holding on THIS branch is a decision too, and it is the one the
+            # agents actually take: nothing novel cleared the floor, so the
+            # deck in the slot stays. It used to stamp nothing and leave no
+            # focus, and the agent then had neither a recorded decision nor
+            # anything to develop -- pike 117 cycles of it, wren 101. The
+            # incumbent is what we are holding, so it is what we refine.
+            if inc_cards and not inc_is_copy:
+                hold_and_refocus(
+                    state, tried,
+                    incumbent.get("name") or state.get("current") or "deck",
+                    inc_cards, inc_plan, float(inc.wins), args.rebank_after,
+                    f"nothing novel cleared the {floor:.1f}W floor; "
+                    f"best of {len(ranked)} candidate(s) was {best_seen:.1f}W")
+            else:
+                # A copy gets no development: it is a deck we are not allowed
+                # to keep, so refining it would spend the climb on something
+                # the novelty rule will evict. Still a decision; still stamped.
+                state["held_at"] = time.strftime("%Y-%m-%d %H:%M:%S",
+                                                 time.gmtime())
+                state["held_reason"] = (
+                    f"nothing novel cleared the {floor:.1f}W floor and the "
+                    f"installed deck is a copy, so it was not refined")
         state["tried"] = tried
         _save("explore.json", state)
         return 0
@@ -3238,13 +3333,8 @@ def cmd_explore(args, api: Api) -> int:
         seen_ids.add(ident(archs[i]))
         state["tried_ids"] = sorted(seen_ids)
         state["tried"] = tried
-        # Record that this was a DECISION, not an idle cycle. The health check
-        # asks whether the agent is still choosing, and it had only
-        # installed_at to go on -- so holding a good deck, which is the whole
-        # purpose of this branch, read to it as a stall.
-        state["held_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
-        state["held_reason"] = (f"{which} {keep_w:.1f}W beat the best "
-                                f"candidate at {w:.1f}W")
+        _hold_reason = (f"{which} {keep_w:.1f}W beat the best "
+                        f"candidate at {w:.1f}W")
         if kd is not None:
             kd["cards"], kd["plan"] = install(slot_id, kd["name"],
                                               kd["cards"], kd["plan"])
@@ -3256,52 +3346,12 @@ def cmd_explore(args, api: Api) -> int:
         else:
             k_name = incumbent.get("name") or state.get("current") or "deck"
             k_cards, k_plan = inc_cards, inc_plan
-        # Keeping a deck in the slot and DEVELOPING it are separate
-        # decisions. A deck freshly banked by refine_patience has just
-        # finished its climb, and re-focusing it would walk straight back
-        # into a loop the agent deliberately left -- so it stays in the slot
-        # to play and the scan carries on next cycle.
-        #
-        # But that verdict is a MEASUREMENT, and it ages. Read as permanent it
-        # froze four agents inside a day: holding the right deck and doing
-        # nothing afterwards but a scan the guard above then rejected. So the
-        # bank expires, and an expired one is re-opened rather than obeyed.
-        _live, _why = bank_is_live(tried.get(k_name), args.rebank_after)
-        if _live:
-            print(f"explore: '{k_name}' was banked after refinement ({_why}); "
-                  f"holding it to play and scanning again next cycle")
-            state["focus"] = None
-        else:
-            # An EXPIRED bank is re-opened, and says so. The deck is already
-            # in the slot and already the best thing this agent has; the only
-            # question is whether it is allowed to get better.
-            _reopened = (tried.get(k_name) or {}).get("refined_to")
-            if _reopened is not None:
-                print(f"explore: '{k_name}' was banked at {_reopened}W but "
-                      f"the verdict expired ({_why}); climbing it again")
-                tried[k_name].pop("refined_to", None)
-                tried[k_name].pop("banked_at", None)
-                state["tried"] = tried
-            f = state.get("focus") or {}
-            if not f.get("cards") or _ctr(f.get("cards") or []) != _ctr(k_cards):
-                f = {"name": k_name, "cards": k_cards, "plan": k_plan,
-                     "history": [], "screens": [], "stale": 0}
-            # stale is NOT reset for a focus we are only re-measuring:
-            # refine_patience is what eventually banks a deck that has
-            # stopped improving, and zeroing it here puts that out of
-            # reach.
-            f.update({"screen": round(keep_w, 1),
-                      "screens": ((f.get("screens") or [])
-                                  + [round(keep_w, 1)])[-12:]})
-            if _reopened is not None:
-                # A re-opened bank gets a fresh patience budget. It was banked
-                # AT the patience limit, so carrying `stale` over would re-bank
-                # it on the very next cycle and the expiry would buy exactly
-                # one climb. This is the one case where zeroing it is right --
-                # the comment above governs a focus being re-measured mid-life.
-                f["stale"] = 0
-            f.setdefault("stale", 0)
-            state["focus"] = f
+        # The hold decision and the re-focus are hold_and_refocus()'s now,
+        # shared with the "nothing cleared the floor" branch above. They used
+        # to live only here, which is exactly why that branch froze two agents
+        # for days: it is the branch an agent with a STRONG incumbent takes.
+        hold_and_refocus(state, tried, k_name, k_cards, k_plan, keep_w,
+                         args.rebank_after, _hold_reason)
         _save("explore.json", state)
         return 0
 
