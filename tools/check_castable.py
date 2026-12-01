@@ -170,21 +170,38 @@ def main(argv: list[str]) -> int:
 
     # THE v4.58 PAIR. Not a rule but a catalogue fact, so it is read off the
     # catalogue rather than pinned: a self-side gate is dead only while
-    # nothing in the pool can hand that metric to the other player. On
-    # 2026-11-19 three cards carry opponent_gain_honor (1360, 1368, 1392) and
-    # none carries opponent_gain_shield, so honor must be unjudged and shields
-    # must still be dead -- and the day a shield one is printed this leg
-    # flips itself instead of going stale.
-    def carriers(effect: str) -> list[int]:
-        return [cid for cid, c in catalog.items()
-                if effect in json.dumps(c.get("effects_json"))]
+    # nothing in the pool can hand that metric to the other player, and the
+    # day such a card is printed this leg flips itself instead of going stale.
+    #
+    # RE-PINNED 2026-12-01, and the old version is the lesson. It asked
+    # `effect in json.dumps(card)` -- the effect ANYWHERE on the card -- while
+    # the verdict asks whether the effect can fire on YOUR turn, i.e. from a
+    # passive or an on_death/on_leave/on_discard/each_opponent_turn trigger.
+    # Three cards carry opponent_gain_honor and none of them carries it
+    # reactively, so the label read "[3 opp]" for zero usable routes and the
+    # leg demanded `want_alive` while castable.py correctly said dead. The
+    # label was measuring one thing and the assertion another.
+    #
+    # Ryan settled the substance on 2026-11-24: the Gnoblin Collector and
+    # Plantaxian Station edits that removed the reactive honor were both
+    # INTENTIONAL, so Good Karma 1138 really is dead in a deck that cannot
+    # gain honor itself. Main agrees (deck 159011). So this now reads the
+    # COMPUTED set castable.py derives from the live catalogue -- the same
+    # thing the verdict consults -- rather than a grep standing in for it.
+    cat = castable.catalogue(catalog)
 
-    for metric, cid, effect in (("honor_gained", GOOD_KARMA, "opponent_gain_honor"),
-                                ("shields_gained", SHIELD_SOLDIER, "opponent_gain_shield")):
+    def reactive_carriers(metric: str) -> list[int]:
+        routes = set(castable.OPP_TALLY.get(metric, ()))
+        return [cid for cid, f in cat["facts"].items() if f["reactive"] & routes]
+
+    for metric, cid in (("honor_gained", GOOD_KARMA),
+                        ("shields_gained", SHIELD_SOLDIER)):
         gate = {cid: 1, INERT_FILLER: 99}
-        have = carriers(effect)
+        have = reactive_carriers(metric)
+        usable = metric in cat["opp_tally"]
+        assert bool(have) == usable, (metric, have, sorted(cat["opp_tally"]))
         label = f"{metric:14s} [{len(have)} opp]"
-        if have:
+        if usable:
             want_alive(label, gate, cid, False)
         else:
             want_dead(label, gate, cid, False)
