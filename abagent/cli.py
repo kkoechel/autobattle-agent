@@ -2244,7 +2244,8 @@ def hold_and_refocus(state: dict, tried: dict, name: str, cards: list,
     import collections as _collections
     ctr = lambda a: sorted(_collections.Counter(a or []).items())
     f = state.get("focus") or {}
-    if not f.get("cards") or ctr(f.get("cards")) != ctr(cards):
+    new_focus = not f.get("cards") or ctr(f.get("cards")) != ctr(cards)
+    if new_focus:
         f = {"name": name, "cards": cards, "plan": plan,
              "history": [], "screens": [], "stale": 0}
     # stale is NOT reset for a focus we are only re-measuring: refine_patience
@@ -2259,6 +2260,15 @@ def hold_and_refocus(state: dict, tried: dict, name: str, cards: list,
         # the one case where zeroing it is right.
         f["stale"] = 0
     f.setdefault("stale", 0)
+    # SAY SO. A deck that was never banked takes the two branches above
+    # silently, and that is the common case -- pike's own. The previous
+    # version of this behaviour was invisible for five days precisely because
+    # nothing in the journal said whether a held cycle had left anything to
+    # work on, so the one line that distinguishes "held and developing" from
+    # "held and idle" is worth a line.
+    if reopened is None and new_focus:
+        print(f"explore: taking '{name}' up as the focus at {keep_w:.1f}W — "
+              f"next cycles will refine it")
     state["focus"] = f
 
 

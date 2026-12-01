@@ -144,6 +144,28 @@ hold(st, {})
 ok("a held cycle now leaves a focus for plan_round to work on",
    bool((st.get("focus") or {}).get("cards")))
 
+print("\n9. It SAYS it took the deck up -- and does not say it every cycle.")
+import contextlib, io  # noqa: E402
+
+def say(state, tried, cards=CARDS):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        hold(state, tried, cards=cards)
+    return buf.getvalue()
+
+st = {}
+out = say(st, {})
+ok("a fresh takeup is logged", "taking" in out and "as the focus" in out, repr(out))
+# The SECOND cycle re-measures the same focus. A line every half hour would
+# bury the one that matters, and "held and developing" is already established.
+out2 = say(st, {})
+ok("re-measuring the same deck is silent", "taking" not in out2, repr(out2))
+out3 = say(st, {}, cards=OTHER)
+ok("a different deck is logged again", "taking" in out3, repr(out3))
+out4 = say({}, {"Pike's Deck": {"refined_to": 21.6, "banked_at": hours_ago(2)}})
+ok("a live bank logs its own reason instead", "was banked after refinement" in out4
+   and "taking" not in out4, repr(out4))
+
 print()
 if FAILED:
     print(f"{len(FAILED)} failure(s):")
