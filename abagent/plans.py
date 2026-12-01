@@ -58,6 +58,32 @@ SCALAR_FIELDS: list[tuple[str, list]] = [
     # lengthen a sweep that is already the binding constraint on cycle time --
     # which is why they sit after everything with a measured effect.
     ("hold_removal_without_target", [True, False]),
+    # v4.81, added 2026-12-01. The same idea as the line above, for on_enter
+    # effects that TARGET rather than destroy -- damage to a tagged/random/
+    # weakest creature, return, stun, mute, exile_tagged. Held while none of
+    # them has an enemy target, at the hand limit like held removal.
+    #
+    # v4.82 narrowed BOTH holds a week later and the narrowing is why this is
+    # worth testing rather than assuming: a card with a recurring trigger of
+    # its own, a non-creature with an effect-bearing passive, or a creature
+    # whose held effects are symmetric with its owner's pools empty too, is no
+    # longer held. So the field now withholds strictly less than it used to,
+    # and whether that is a gain is a question about the deck.
+    ("hold_effects_without_target", [True, False]),
+    # v4.80, added 2026-12-01. Keep a card in hand until its on_enter
+    # pay-then bonus (utilize_and, sacrifice_and, pay_*_and, discard_and,
+    # recycle_and, exile_discard_and, spend_counters_and, pay_and) and any
+    # only_if on it can actually be paid. The card counts itself where the
+    # ability allows. Deck-gated: 18 live cards carry such an ability and 9
+    # carry an on_enter only_if, so most decks cannot answer the question.
+    ("hold_until_payable", [True, False]),
+    # v4.80. When the engine picks a permanent to utilize, prefer entries with
+    # an ACTIVE on_self_utilized passive; cost_preference then picks among
+    # them. Needs BOTH halves in the deck to mean anything -- something that
+    # utilizes (168 live cards) AND something rewarded for being utilized (10)
+    # -- so it is gated on the pair, not on either alone. A gate on one half
+    # would have the sweep testing a field that cannot move.
+    ("utilize_rewarded_first", [True, False]),
     ("prefer_new_names", [True, False]),
     # v4.78, added 2026-11-28. Under play_priority=card_order ONLY: move the
     # first Ancient Power Station (id 1) to the front of the hand while its
@@ -122,36 +148,122 @@ _ON_ENTER_REMOVAL = frozenset({
 })
 
 
-def _deck_has_on_enter_removal(cards, catalog) -> bool:
+# v4.80's hold_until_payable waits for a pay-then bonus to become payable.
+# These are the ability types the engine checks, from the handoff entry.
+_ON_ENTER_PAY_THEN = frozenset({
+    "utilize_and", "sacrifice_and", "pay_honor_and", "pay_life_and",
+    "pay_shields_and", "discard_and", "recycle_and", "exile_discard_and",
+    "spend_counters_and", "pay_and",
+})
+
+# v4.81's hold_effects_without_target waits for an enemy target for these.
+_ON_ENTER_TARGETED = frozenset({
+    "deal_damage_to_random_tagged", "deal_damage_to_tagged",
+    "deal_damage_to_permanents_by_cost", "deal_damage_to_random_creature",
+    "deal_damage_to_weakest_creature", "return_opponent_permanent",
+    "stun_permanent", "mute_permanent", "exile_tagged",
+})
+
+# v4.80's utilize_rewarded_first reorders the pool the engine utilises FROM,
+# so it needs a utilise site and a card that is rewarded for being utilised.
+_UTILIZE_SITES = frozenset({"utilize_and", "utilize_own_permanent"})
+_UTILIZE_REWARD = "on_self_utilized"
+
+
+def _effects_of(cid, catalog):
+    """A card's effects_json as a dict, parsing the string form."""
     import json as _json
+    ej = (catalog or {}).get(cid, {}).get("effects_json")
+    if isinstance(ej, str):
+        try:
+            ej = _json.loads(ej)
+        except ValueError:
+            return None
+    return ej if isinstance(ej, dict) else None
 
-    def types_in(node, acc):
-        if isinstance(node, dict):
-            t = node.get("type")
-            if isinstance(t, str):
-                acc.add(t)
-            for v in node.values():
-                types_in(v, acc)
-        elif isinstance(node, list):
-            for v in node:
-                types_in(v, acc)
 
+def _types_in(node, acc):
+    """Every effect type anywhere under `node`."""
+    if isinstance(node, dict):
+        t = node.get("type")
+        if isinstance(t, str):
+            acc.add(t)
+        for v in node.values():
+            _types_in(v, acc)
+    elif isinstance(node, list):
+        for v in node:
+            _types_in(v, acc)
+
+
+def _on_enter_scan(cards, catalog) -> tuple[set, bool]:
+    """(effect types under on_enter triggers, did any carry an only_if).
+
+    Walks the WHOLE trigger, nested wrappers included, where the engine counts
+    only TOP-LEVEL on_enter effects -- deliberately over-inclusive, because
+    over-including costs a test of a field that turns out dead, and
+    under-including means never testing a live one.
+    """
+    types: set = set()
+    only_if = False
     for cid in set(cards or []):
-        ej = (catalog or {}).get(cid, {}).get("effects_json")
-        if isinstance(ej, str):
-            try:
-                ej = _json.loads(ej)
-            except ValueError:
-                continue
-        if not isinstance(ej, dict):
+        ej = _effects_of(cid, catalog)
+        if ej is None:
             continue
         for tr in ej.get("triggers") or []:
-            if tr.get("event") != "on_enter":
+            if not isinstance(tr, dict) or tr.get("event") != "on_enter":
                 continue
-            found: set = set()
-            types_in(tr.get("effect"), found)
-            if found & _ON_ENTER_REMOVAL:
-                return True
+            _types_in(tr.get("effect"), types)
+            if "only_if" in tr or _has_key(tr.get("effect"), "only_if"):
+                only_if = True
+    return types, only_if
+
+
+def _has_key(node, key: str) -> bool:
+    if isinstance(node, dict):
+        return key in node or any(_has_key(v, key) for v in node.values())
+    if isinstance(node, list):
+        return any(_has_key(v, key) for v in node)
+    return False
+
+
+def _deck_has_on_enter_removal(cards, catalog) -> bool:
+    types, _ = _on_enter_scan(cards, catalog)
+    return bool(types & _ON_ENTER_REMOVAL)
+
+
+def _deck_has_payable_bonus(cards, catalog) -> bool:
+    """v4.80 hold_until_payable: is there anything to wait FOR?"""
+    types, only_if = _on_enter_scan(cards, catalog)
+    return bool(types & _ON_ENTER_PAY_THEN) or only_if
+
+
+def _deck_has_targeted_enter_effect(cards, catalog) -> bool:
+    """v4.81 hold_effects_without_target: is there a targeted enter effect?"""
+    types, _ = _on_enter_scan(cards, catalog)
+    return bool(types & _ON_ENTER_TARGETED)
+
+
+def _deck_rewards_utilize(cards, catalog) -> bool:
+    """v4.80 utilize_rewarded_first: BOTH a utilise site and a rewarded card.
+
+    Either half alone cannot move play. With nothing to utilise the ordering
+    is never consulted; with nothing rewarded every entry sorts equal and
+    cost_preference decides exactly as before.
+    """
+    utilises = rewarded = False
+    for cid in set(cards or []):
+        ej = _effects_of(cid, catalog)
+        if ej is None:
+            continue
+        types: set = set()
+        _types_in(ej, types)
+        ac = ej.get("additional_cost")
+        if (types & _UTILIZE_SITES) or (isinstance(ac, dict) and ac.get("utilize")):
+            utilises = True
+        if _UTILIZE_REWARD in types:
+            rewarded = True
+        if utilises and rewarded:
+            return True
     return False
 
 
@@ -181,6 +293,18 @@ def is_live_field(plan: dict, field: str, cards=None, catalog=None) -> bool:
             return False
     if field == "hold_removal_without_target":
         if cards is not None and not _deck_has_on_enter_removal(cards, catalog):
+            return False
+    # v4.81: nothing to hold without a targeted on_enter effect in the deck.
+    if field == "hold_effects_without_target":
+        if cards is not None and not _deck_has_targeted_enter_effect(cards, catalog):
+            return False
+    # v4.80: nothing to wait for without a pay-then bonus or an only_if.
+    if field == "hold_until_payable":
+        if cards is not None and not _deck_has_payable_bonus(cards, catalog):
+            return False
+    # v4.80: needs a utilise site AND a card rewarded for being utilised.
+    if field == "utilize_rewarded_first":
+        if cards is not None and not _deck_rewards_utilize(cards, catalog):
             return False
     if field == "aps_first":
         if cards is not None and not _deck_has_aps(cards):
@@ -315,7 +439,9 @@ def describe(plan: dict) -> str:
     for k in ("play_priority", "energy_hold", "energy_hold_scope",
               "target_preference", "self_target_preference", "cost_preference",
               "discard_priority", "card_order_hold",
-              "hold_removal_without_target", "prefer_new_names", "aps_first"):
+              "hold_removal_without_target", "hold_effects_without_target",
+              "hold_until_payable", "utilize_rewarded_first",
+              "prefer_new_names", "aps_first"):
         if k in plan and is_live_field(plan, k):
             parts.append(f"{k}={plan[k]}")
     if plan.get("card_order") and is_live_field(plan, "card_order"):
@@ -377,10 +503,18 @@ PORTABLE_FIELDS = (
     # Station (id 1), and it is read only under card_order, which does not
     # carry either. Same reasoning as hold_removal_without_target.
     #
+    # The v4.80/v4.81 trio -- hold_effects_without_target, hold_until_payable,
+    # utilize_rewarded_first -- is absent for that same reason, and most
+    # plainly of all: each is gated on the deck holding a particular KIND of
+    # card (66, 18 and 10+168 of 1,529 respectively), and a rotation can
+    # easily land a deck holding none of them. Carrying a value learned where
+    # the field was live into a deck where it is dead is not a carried
+    # finding, it is noise with a provenance.
+    #
     # discard_priority DOES carry (it is above), and that needs care now that
     # v4.79 added custom_order: the VALUE is portable but its discard_order
     # list names specific cards, exactly like card_order. carry_over() reseeds
-    # it against the fresh deck -- see _carry_discard_order below.
+    # it against the fresh deck from carry_over()'s own `cards` argument.
 )
 
 
