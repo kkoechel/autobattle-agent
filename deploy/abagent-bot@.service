@@ -29,7 +29,7 @@ Environment=ABAGENT_VAR=/opt/abagent/var-%i
 # expands an unset ${VAR} to nothing, which makes argparse read the next token
 # ("explore") as the arena and die loudly. Loud is the behaviour we want --
 # the silent version of this mistake is an agent entering no cohorts at all.
-ExecStart=/usr/local/bin/abagent-serialise 0 /usr/bin/python3 -u -m abagent.cli --arena ${ABAGENT_ARENA} --deck-id ${ABAGENT_DECK_ID} \
+ExecStart=/usr/local/bin/abagent-serialise 120 /usr/bin/python3 -u -m abagent.cli --arena ${ABAGENT_ARENA} --deck-id ${ABAGENT_DECK_ID} \
   explore --register $ABAGENT_FLAGS
 
 # Below the two original agents, which are below the live games. These are
@@ -57,12 +57,33 @@ ReadWritePaths=/opt/abagent/var-%i /opt/abagent/bin
 # pairs collided every hour rather than occasionally.
 # Exit 75 means "both slots were busy, skipped this cycle" and is a success,
 # not a failure.
+# The 120 is the WAIT. If both slots are busy the wrapper polls every 5s for
+# up to two minutes before giving up, instead of skipping outright. It was 0
+# until 2026-12-02, on the reasoning that these agents are expendable and a
+# skipped cycle simply comes round again -- true, but with demand at only 41%
+# of the two slots, almost every skip was a collision that clears in seconds.
+# Measured against the real hold times over 360 simulated hours: the median
+# waiter waits 20s, p90 90s, max 115s, and the modelled skip rate falls from
+# 14.5 to 6.0 per 36h on top of the 12-02 re-stagger's 39.4 -> 14.5.
+# abagent-combo keeps a wait of 0 deliberately: 7 of its 18 runs are already
+# killed at its own 3600s wall, so spending 120s of that budget queueing
+# would trade a free skip for an expensive one, and modelling it changes the
+# fleet total by nothing at all (6.0 either way).
 SuccessExitStatus=75
-# The run's own wall, 300s under TimeoutStartSec, so an overrun stops and
-# keeps what it measured instead of being killed with nothing saved. Read as
-# the default for --deadline. Set here rather than in ExecStart so it sits
-# next to the TimeoutStartSec it has to stay under.
-Environment=ABAGENT_DEADLINE=1200
+# The run's own wall. The budget is WAIT + DEADLINE + margin = TimeoutStartSec,
+# i.e. 120 + 1080 + 300 = 1500. The 300s is for the install and save that
+# follow a scan the deadline stopped, so an overrun keeps what it measured
+# instead of being killed with nothing saved.
+#
+# This was 1200 until 2026-12-02, when the serialise wait went from 0 to 120.
+# The wait is spent INSIDE ExecStart, so leaving the deadline at 1200 would
+# have quietly cut that margin to 180 while this comment still claimed 300 --
+# which is the exact way the 2026-11-03 stagger table decayed. It costs
+# nothing measurable: the longest run ever observed on these units is 715s.
+#
+# Read as the default for --deadline. Set here rather than in ExecStart so it
+# sits next to the TimeoutStartSec it has to stay under.
+Environment=ABAGENT_DEADLINE=1080
 
 # ONE validator call's wall cap, three quarters of the TimeoutStartSec below.
 # The harness stops a call that cannot end, names the deck and keeps the

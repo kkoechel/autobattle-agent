@@ -30,9 +30,17 @@
 #
 # Usage: abagent-serialise <wait-seconds> <command...>
 #
-# wait-seconds 0 means skip this cycle if both slots are busy. The expendable
-# agents skip; `abagent` waits, because it is timed to land between cohorts
-# and a skipped cycle means a missed entry window rather than a later one.
+# wait-seconds 0 means skip this cycle if both slots are busy; anything else
+# polls every 5s for that long before giving up.
+#
+# `abagent` has always waited 120s, because it is timed to land between
+# cohorts and a skipped cycle means a missed entry window rather than a later
+# one. Since 2026-12-02 the bots, discover and explore wait 120s too: the
+# box's demand is 41% of the two slots, so a collision there is almost always
+# a few seconds of overlap rather than a full window, and waiting through it
+# took the modelled skip rate from 14.5 to 6.0 per 36h. league-refine waits
+# 600s. `combo` alone still skips at 0, because 7 of its 18 runs are already
+# killed at its 3600s wall and queueing would spend that budget twice.
 #
 # A skip exits 75 and SAYS SO. A guard that declines silently is
 # indistinguishable from one that never ran, and these units are oneshots
