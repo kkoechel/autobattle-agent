@@ -73,6 +73,21 @@ t1=$(date +%s)
 wait $q1 $q2 2>/dev/null
 [ "$rc8" = 0 ] && ok "a waiter with -w 20 got in after $((t1-t0))s instead of skipping" \
     || no "waiter still skipped (rc=$rc8) after $((t1-t0))s"
+# 8b: it must SAY it waited, or the wait is invisible in the journal and
+# indistinguishable from an instant start.
+grep -q 'serialise: waited [0-9]*s for a slot' "$T/o8" \
+    && ok "the wait says so in the journal ($(sed -n 's/^serialise: waited /waited /p' "$T/o8"))" \
+    || no "waited but printed nothing: $(cat "$T/o8")"
+# 8c: and the slot line must stay byte-identical, because this and other
+# log readers match it anchored.
+grep -qx 'serialise: slot [12] of 2' "$T/o8" \
+    && ok "the slot line is unchanged by the wait" \
+    || no "slot line changed: $(cat "$T/o8")"
+# 8d: an instant start must NOT claim to have waited.
+sh "$W" 120 /bin/true > "$T/o8d" 2>&1
+! grep -q 'waited' "$T/o8d" \
+    && ok "an instant start does not claim a wait" \
+    || no "instant start reported a wait: $(cat "$T/o8d")"
 
 # 9: a missing lock file must not take the agents down with it.
 rm -f "$ABAGENT_LOCK2"

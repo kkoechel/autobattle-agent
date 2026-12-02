@@ -75,7 +75,8 @@ exec 9<"$LOCK2"
 # identical argv -- serialise, flock, python3 -- which tripled the apparent
 # concurrency the first time I tried to count running validators.
 slot=
-end=$(( $(/usr/bin/date +%s) + WAIT ))
+start=$(/usr/bin/date +%s)
+end=$(( start + WAIT ))
 while : ; do
     if /usr/bin/flock -n 8; then slot=1; break; fi
     if /usr/bin/flock -n 9; then slot=2; break; fi
@@ -99,6 +100,15 @@ if [ "$slot" = 1 ]; then
 else
     exec 8<&-
 fi
+
+# SAY that it waited. A skip exits 75 and says so, for the reason given
+# above; a wait that prints nothing is indistinguishable in the journal from
+# an instant start, which would make the 2026-12-02 change from wait 0 to
+# wait 120 unobservable. Printed as its own line so that
+# "serialise: slot N of 2" stays byte-identical -- tools/check_serialise.sh
+# matches it anchored, and so does anything else reading these logs.
+waited=$(( $(/usr/bin/date +%s) - start ))
+[ "$waited" -gt 0 ] && echo "serialise: waited ${waited}s for a slot"
 
 echo "serialise: slot $slot of 2"
 exec "$@"
