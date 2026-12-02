@@ -1,0 +1,34 @@
+Per-instance timer phases for abagent-bot@<agent>.
+
+These are systemd drop-ins. abagent-bot@.timer carries the cadence (every 30
+minutes) and each agent's minute-of-hour comes from one file here:
+
+    deploy/bot-timer.d/<agent>.conf
+      -> /etc/systemd/system/abagent-bot@<agent>.timer.d/<name>.conf
+
+<name> is whichever file that agent already has -- four hosts use
+stagger.conf and four override.conf, from two separate rounds of staggering.
+There must be exactly ONE drop-in per agent: two would both be read, in
+lexical order, and the later one would silently win. For a fresh install use
+stagger.conf. The two explorers are whole timer units instead, not drop-ins:
+deploy/abagent-discover.timer and deploy/abagent-explore.timer.
+
+WHY THESE FILES ARE HERE. Until 2026-12-02 the phases existed only on the
+box. Nothing in the repo wrote them, tools/deploy_agent.sh does not carry
+drop-ins, and so the reasoning behind every minute -- which is most of what
+these files are -- would have died with the droplet. They are tracked now;
+deploying them is still by hand:
+
+    scp deploy/bot-timer.d/<agent>.conf \
+        subgames:/etc/systemd/system/abagent-bot@<agent>.timer.d/<name>.conf
+    ssh subgames 'systemd-analyze verify abagent-bot@<agent>.timer \
+      && systemctl daemon-reload && systemctl restart abagent-bot@<agent>.timer'
+
+Verify the unit BEFORE the reload: a bad OnCalendar leaves a timer that never
+fires again, and nothing says so. Check `systemctl list-timers` afterwards and
+confirm the agent has a NEXT, not "n/a". Note that restarting a timer whose
+new minute has already passed in the current period fires the service once,
+there and then -- on 2026-12-02 that cost vane, explore and discover a cycle
+each to lock contention while pike took the free slot.
+
+Re-measure before changing any of it: tools/slot_occupancy.py.
