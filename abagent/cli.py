@@ -1736,18 +1736,37 @@ def plan_round(h, api, args, state, focus, slot_id, catalog, screen, install,
 
     fields = [f for f, _v in plans.SCALAR_FIELDS]
     fields.append("card_order")                      # the order itself
+    # Walk on to the next LIVE field rather than spending the cycle on a dead
+    # one. A dead field used to `return False`, and the caller returns 0
+    # whatever plan_round says, so the whole odd tick measured nothing: pike
+    # lost its 01:33 round to energy_hold_scope (dead while energy_hold is 0,
+    # which the round before had just confirmed was best) and flint two of its
+    # last three. The index still advances one per field CONSIDERED, so the
+    # sweep order and its coverage are unchanged -- only the waiting goes.
     i = int(state.get("plan_field_idx") or 0) % len(fields)
-    state["plan_field_idx"] = (i + 1) % len(fields)
-    field = fields[i]
+    field, skipped = None, []
+    for _ in range(len(fields)):
+        here = fields[i]
+        i = (i + 1) % len(fields)
+        # card_order has no liveness gate; every scalar field does.
+        if here == "card_order" or plans.is_live_field(plan, here, cards,
+                                                       catalog):
+            field = here
+            break
+        skipped.append(here)
+    state["plan_field_idx"] = i
+    if skipped:
+        log(f"plan: skipped {len(skipped)} dead field(s) "
+            f"({', '.join(skipped)})")
+    if field is None:
+        log("plan: every field is dead given the rest of the plan")
+        return False
 
     rng = _random.Random(int(time.time()))
     if field == "card_order":
         cands = plans.promote_moves(plan, n=6, rng=rng)
         cands += [plans.shuffle_card_order(plan, rng, swaps=2) for _ in range(3)]
     else:
-        if not plans.is_live_field(plan, field, cards, catalog):
-            log(f"plan: {field} is dead given the rest of the plan; skipping")
-            return False
         values = dict(plans.SCALAR_FIELDS)[field]
         cands = plans.neighbors(plan, field, values, cards, catalog)
     if not cands:
@@ -1757,6 +1776,7 @@ def plan_round(h, api, args, state, focus, slot_id, catalog, screen, install,
     batch = [("base", cards, plan)]
     batch += [(f"v{k}", cards, p) for k, p in enumerate(cands)]
     sc = h.evaluate(batch, screen, block)
+    mark_refined(state)
     base_w = sc["base"].wins
     best_k, best_w = None, base_w
     for k in range(len(cands)):
@@ -2187,6 +2207,23 @@ def bank_is_live(entry: dict | None, rebank_after_h: float,
         return False, (f"banked {age_h:.1f}h ago, past the "
                        f"{rebank_after_h:g}h cap")
     return True, f"banked {age_h:.1f}h ago"
+
+
+def mark_refined(state: dict) -> None:
+    """Record that this cycle did measured work on the focus.
+
+    health.check_explorer asks "is this agent still choosing?" and had only
+    installed_at and held_at to read it from. The refine and plan paths stamp
+    NEITHER unless they find an improvement, so an agent that screens its
+    focus every cycle and honestly finds nothing read as idle after three
+    hours: on 2026-12-02 five of ten agents were FAILing that way and all five
+    were working. Measuring and declining is the job, not the absence of it.
+
+    A third timestamp rather than touching installed_at, deliberately:
+    installed_at means "the live deck changed" and several other things read
+    it as exactly that.
+    """
+    state["refined_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
 
 
 def hold_and_refocus(state: dict, tried: dict, name: str, cards: list,
@@ -2874,6 +2911,7 @@ def cmd_explore(args, api: Api) -> int:
                                 validate_seeds=args.contend_validate_seeds,
                                 samples=args.contend_samples,
                                 extra_pool=seeds_all)
+            mark_refined(state)
             if got:
                 c2, p2, gain, t = got
                 focus["cards"], focus["plan"] = c2, p2
@@ -3091,6 +3129,7 @@ def cmd_explore(args, api: Api) -> int:
                   + (f"; stopped on {stop}" if stop else ""))
             state["installed_at"] = time.strftime("%Y-%m-%d %H:%M:%S",
                                                   time.gmtime())
+            mark_refined(state)
             state["focus"] = focus
             state["tried"] = tried
             _save("explore.json", state)
@@ -3101,6 +3140,7 @@ def cmd_explore(args, api: Api) -> int:
               f"({focus['stale']}/{args.refine_patience}), best "
               f"{focus.get('screen')}W")
         if focus["stale"] < args.refine_patience:
+            mark_refined(state)
             state["focus"] = focus
             state["tried"] = tried
             _save("explore.json", state)

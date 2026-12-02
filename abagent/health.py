@@ -75,13 +75,32 @@ def check_explorer(var: str, max_idle_h: float = 3.0) -> list[tuple[bool, str]]:
     # having cli.py touch installed_at matters: installed_at means "the live
     # deck changed", several other things read it, and overloading it to mean
     # "something happened" would lose the distinction this check needs.
+    # Third timestamp, added 2026-12-02: refined_at.
+    #
+    # installed_at and held_at between them miss the path an agent with a
+    # focus spends most of its time on. The refine block and plan_round
+    # measure every cycle and stamp nothing unless they find a GAIN, so an
+    # agent screening a deck honestly and finding no improvement read as a
+    # stall: discover 7.7h, ember 7.1h, pike 4.5h and wren 4.2h were all
+    # FAILing at 03:00 UTC and all four were running normally, clearing
+    # themselves only when they next fell through to rotation.
+    #
+    # Measuring and declining is the work, so it counts as movement. It stays
+    # a separate field for the reason given above about installed_at: that one
+    # means "the live deck changed" and other things read it that way.
     i_age = _age_hours(st.get("installed_at"))
     h_age = _age_hours(st.get("held_at"))
-    ages = [a for a in (i_age, h_age) if a is not None]
+    r_age = _age_hours(st.get("refined_at"))
+    ages = [a for a in (i_age, h_age, r_age) if a is not None]
     age = min(ages) if ages else None
     moving = age is not None and age < max_idle_h
     if age is None:
         msg = "slot has never been changed"
+    elif (r_age is not None and r_age == age
+            and (h_age is None or r_age < h_age)
+            and (i_age is None or r_age < i_age)):
+        _nm = ((st.get("focus") or {}).get("name")) or "its focus"
+        msg = f"refining '{_nm}', last measured {r_age:.1f}h ago"
     elif h_age is not None and (i_age is None or h_age < i_age):
         msg = (f"slot deliberately held {h_age:.1f}h ago"
                + (f" ({st['held_reason']})" if st.get("held_reason") else ""))
