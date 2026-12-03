@@ -71,11 +71,35 @@ def allowed_rarities(slug: str) -> set[str] | None:
 # so an expansion's legal pool is "cards filed here, plus the basics", which
 # is one set and not a sum. tools/test_expansions.py asserts it that way.
 #
-# Declared rather than discovered, for the same reason ARENA_RARITIES is: the
-# payload's 325 tags give no way to tell an expansion tag from an ability tag,
-# so the list is written down and then CHECKED -- see unfiled_playable().
+# Declared rather than discovered, for the same reason ARENA_RARITIES is: a
+# single card's tag list gives no way to tell an expansion tag from an ability
+# tag, so the list is written down and then CHECKED -- see unfiled_playable().
+#
+# `nightsweets` added 2026-12-03 for expansion_id 14, whose first and so far
+# only card is 1621 Candy Bat (created 2026-12-02 18:19). It was DERIVED, not
+# guessed -- the distinction league.py's EXPANSION_NAME_TO_SLUG insists on:
+#
+#   The payload carries BOTH `tags` and `ability_tags`, and the slug is in the
+#   difference. residue(c) = tags - ability_tags - the subtype's own words
+#   reproduces the slug for 1177 of the 1247 cards in the five expansions
+#   above EXACTLY, and for the other 70 returns the right slug plus a
+#   supertype word (structure/relic/enchantment). What matters is the
+#   direction of the error: across all 1247, the number of cards whose residue
+#   DROPS the true slug is ZERO, so the slug is always present. Card 1621's
+#   residue is the single element {nightsweets} -- `candy` falls out as a word
+#   of its own subtype, "Candy Bat". This works because the main app files the
+#   tag itself (autobattle.online 8d29699, "every card carries its
+#   expansion's slug as a tag") and reserves slugs (expansion_sync_card_tag).
+#
+# Its DISPLAY NAME is deliberately still unmapped. The slug is what a CARD
+# carries and that is what this set needs; the name is what GET /leagues
+# reports, and nothing has reported it yet, so adding a guess to
+# EXPANSION_NAME_TO_SLUG would be exactly the coin-flip that comment forbids.
+# A Nightsweets league will hold loudly with the real name, which is the
+# designed behaviour and the moment to map it.
 EXPANSIONS: frozenset[str] = frozenset({
-    "starter", "skeletron-inv", "khaos", "outworld", "underworld"})
+    "starter", "skeletron-inv", "khaos", "outworld", "underworld",
+    "nightsweets"})
 
 # The always-legal basics, by rarity rather than by expansion: 3 cards (57
 # Straw Man-at-Arms, 1 Ancient Power Station, 811 Brindeloid Warrior), each
