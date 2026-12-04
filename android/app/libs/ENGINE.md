@@ -547,3 +547,57 @@ pulled back off the phone is byte-identical to the one in the AAR
 phone, the same bytes at every hop.**
 
 The upload stays Ryan's.
+
+## 2026-12-04: v4.85, versionCode 51 / 1.40 — and the router flips back to Go
+
+Built from `1ce0286` (engine subtree `51ee2c8e`) on Ryan's ask, before the
+Play upload rather than after it. `engine.aar` is 2,211,569 bytes, sha256
+`2cba288f…`; `libgojni.so` inside it is 3,995,688 bytes, sha256 `11a1333b…`.
+Built on the LAPTOP with the same toolchain as 4.76 — go1.26.0 from the module
+cache, NDK r27c — because `gomobile bind` is a Go build and only Gradle is
+beyond this machine.
+
+### The point of this one: the shas AGREE, so the app runs Go again
+
+`js/battle-engine.js` has not changed since `1ce0286`, so the file the live
+site serves hashes `b1c1a7d7…` and that is exactly this AAR's recorded
+`js_sha256`. The router therefore picks **Go**, where 47–50 would have fallen
+back to the server's JS at about 2.2x the cost. A stale AAR costing only speed
+is the design; not being stale is better.
+
+### Nine engine versions, and the same single fixture notices
+
+| | |
+|---|---|
+| `payload.json` (1491) | `6ac148d4…` → **`69a21760…`** |
+| the other ten | byte-identical 4.76 → 4.85 |
+
+4.77–4.85 is eight behavioural changes (4.79 custom discard order, 4.80
+`hold_until_payable`, 4.81 `hold_effects_without_target`, 4.82 hold switches,
+4.83 the 500-permanent board ceiling, 4.84 board triggers passing the
+opponent's plan, 4.85 `save_for`) and the only fixture that moves is the broad
+collateral one. That is now three bumps in a row saying the same thing: keep
+the fixture nobody designed to witness anything.
+
+### Verification
+
+| | |
+|---|---|
+| `go test ./...` on the extracted tree | ok |
+| **four** witnesses agree on all eleven digests | `cmd/parity --hash`; `cmd/mobilecheck` (the bind surface, reporting `4.85`); the league's own `validate_linux_amd64 v4.85` copied off subgames (sha `18f11b3f…`, identical both ends) compared byte for byte against `parity`'s full output; and the served JS run under node |
+| the comparison can actually fail | positive control: a truncated payload gives a different digest, so "identical" is a result and not a constant |
+| engine version inside the shipped library | the bytes contain `4.85` and no other 4.5x/4.6x/4.7x/4.8x; the 4.76 `.so` contains `4.76` and not `4.85`. NOTE: `strings | grep '\b4\.[0-9]{2}\b'` finds NOTHING — Go concatenates short strings, so there is no word boundary. Grep the raw bytes. |
+| `check_engine_parity.sh` | **PARITY OK**, league v4.85 against AAR v4.85 |
+| the five sites that must move together | `engine.aar.json`, `EngineParityTest.engineVersion`, both `Fixture` tables, `JsEngineParityTest.pinnedEngineSha`, and `androidTest/assets/battle-engine.js` re-pinned to 463,032 bytes / `b1c1a7d7…` |
+
+### NOT verified this time, and why
+
+**The instrumented suite did not run.** It needs Gradle plus the phone on the
+same machine, and this laptop cannot run Gradle while a droplet cannot see the
+phone. The 11-24 entry's "49/49 on the S22" has no counterpart here. What
+stands in for it: the eleven digests are CLI-derived and four independent
+witnesses agree, which is the property those tests assert — but the assertion
+itself is unrun, and the on-device leg (that the arm64 `.so` in the bundle is
+the one just built) is unproven for this build.
+
+The upload stays Ryan's.

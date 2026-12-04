@@ -64,6 +64,17 @@
   // v4.75: create_token_copy's own `max_tokens` may raise that limit for one
   // effect (Pity Pete's 27 Terrains), never past this. It only ever raises.
   const MAX_TOKEN_OVERRIDE = 50;
+  // v4.83: a board ceiling for permanents that come from nothing. tokenCap
+  // bounds ONE fire; it cannot bound many fires a turn over many turns. Found
+  // live 2026-12-01 (draft 2798, match 652): Ryzo, the Golden Cap mints a
+  // Mighty Mushroom on every life gain, the board grew ~200 a turn (5,000 by
+  // turn 107) while the opponent sat at 18 life, and since every passive scan
+  // walks the whole board each turn got slower -- the phone stalled and every
+  // validator timed out on that shard. A token or a manifest into play now
+  // does not enter while its receiver already has this many permanents.
+  // Reanimation and plays from hand are bounded by the deck and are unchanged.
+  const MAX_BOARD_PERMANENTS = 500;
+  function boardFull(pl) { return pl.board.length >= MAX_BOARD_PERMANENTS; }
   function tokenCap(eff) {
     const m = Math.floor(Number(eff.max_tokens) || 0);
     return Math.max(MAX_TOKEN_COPIES_PER_FIRE, Math.min(m, MAX_TOKEN_OVERRIDE));
@@ -205,6 +216,10 @@
       deck:      cards.slice(),
       board:     [],
       discard:   [],
+      // Replay only: ids of every card this player lost to an exile, in
+      // order. Read by snapPlayer (the visualiser's EXILE pile) and nothing
+      // else -- no rule looks at it, so it changes no result.
+      exiled:    [],
       championId:      championId ?? null,
       championCostInc: 0,
       championInZone:  (championId != null),
@@ -245,6 +260,12 @@
       return true;
     }
     return false;
+  }
+
+  // Replay-only bookkeeping for the EXILE pile (see `exiled` above). Tokens
+  // are left out: a token that leaves play never lands anywhere.
+  function noteExiled(pl, ids) {
+    if (pl && pl.exiled && ids && ids.length) pl.exiled.push(...ids);
   }
 
   // A create_token_copy entry exiles instead of following the normal
@@ -1064,6 +1085,11 @@
   function reanimateOne(ap, op, cid, cardDefs, rand, log, fromZone, isToken, plan, opPlan, toOpp) {
     const def = cardDefs[cid];
     if (!def) return;
+    // v4.83: see MAX_BOARD_PERMANENTS. Manifests into play check at their call sites.
+    if (isToken && boardFull(ap)) {
+      if (log) log.push(`  no token copy of ${def.name || cid}: board is full (${MAX_BOARD_PERMANENTS} permanents)`);
+      return;
+    }
     const entry = {
       owner:    ap,
       card_id:  cid,
@@ -1393,7 +1419,7 @@
     for (let k = 0; k < n; k++) {
       const cands = utilizeCostPool(ap, cardDefs, ac);
       if (!cands.length) break;
-      const t     = selectUtilizeTarget(cands, plan?.cost_preference ?? 'random', rand, cardDefs);
+      const t     = selectUtilizeTarget(cands, plan?.cost_preference ?? 'random', rand, cardDefs, plan?.utilize_rewarded_first === true);
       t.utilized  = true;
       if (log) log.push(`  utilized ${cardDefs[t.card_id]?.name || t.card_id} as additional cost`);
       firePassives(ap, 'on_utilized', ap, op, rand, cardDefs, log, false, plan, opPlan, t);
@@ -1587,6 +1613,7 @@
     for (let i = 0; i < n; i++) {
       const cid = selectPileCard(pool, cpref, cardDefs, rand);
       pool.splice(pool.indexOf(cid), 1);
+      noteExiled(ap, [cid]);
     }
     ap.discard = pool;
     tally(ap, 'cards_exiled', n);
@@ -1687,7 +1714,7 @@
     const exl = costInt(ac.exile_library);
     if (exl > 0) {
       const n = Math.min(exl, ap.deck.length);
-      ap.deck.splice(0, n);
+      noteExiled(ap, ap.deck.splice(0, n));
       tally(ap, 'cards_exiled', n);
       // Same wording as exile_self_deck: js/battle-visualizer.js parses it
       // (anchored, so no "as additional cost" suffix) to keep library counts.
@@ -2868,7 +2895,7 @@
           const amp = a + sumCombatKW(ap.board, 'amplify_mill', cardDefs);
           // Same negative-amplify_mill floor as mill_opponent above.
           const exileCount = Math.max(0, Math.min(amp, op.deck.length));
-          for (let mi = 0; mi < exileCount; mi++) op.deck.shift();
+          for (let mi = 0; mi < exileCount; mi++) noteExiled(op, [op.deck.shift()]);
           ap.milledOpponentTotal = (ap.milledOpponentTotal || 0) + exileCount;
           tally(op, 'cards_exiled', exileCount);
         push(`exiled ${exileCount} card${exileCount !== 1 ? 's' : ''} from the top of opponent's library (${op.deck.length} remain)${amp > a ? ' (amplified)' : ''}`);
@@ -2895,7 +2922,7 @@
         } else {
           const amp = a + sumCombatKW(ap.board, 'amplify_mill', cardDefs);
           const exileCount = Math.max(0, Math.min(amp, ap.deck.length));
-          for (let mi = 0; mi < exileCount; mi++) ap.deck.shift();
+          for (let mi = 0; mi < exileCount; mi++) noteExiled(ap, [ap.deck.shift()]);
           tally(ap, 'cards_exiled', exileCount);
         push(`exiled ${exileCount} card${exileCount !== 1 ? 's' : ''} from the top of your own library (${ap.deck.length} remain)${amp > a ? ' (amplified)' : ''}`);
           if (exileCount > 0) {
@@ -2943,7 +2970,7 @@
           ? xTo.deck.length
           : Math.max(0, Math.min(xAmp, xTo.deck.length));
         if (!xN) { push(`nothing to exile from ${xWho} library`); break; }
-        for (let xi = 0; xi < xN; xi++) xTo.deck.shift();
+        for (let xi = 0; xi < xN; xi++) noteExiled(xTo, [xTo.deck.shift()]);
         if (xOpp) ap.milledOpponentTotal = (ap.milledOpponentTotal || 0) + xN;
         // The exile has HAPPENED by here. A missing def costs the library those
         // cards and puts nothing back, which is why the id is checked before
@@ -2975,7 +3002,7 @@
           // recycle_opponent is about the CASTER's preference and still
           // holds); what changed is that the defender is no longer choosing at
           // random on a player's behalf.
-          const idx = pickDiscardFrom(op.hand.map((_, ci) => ci), op.hand, cardDefs, opPlan, rand);
+          const idx = pickDiscardFrom(op.hand.map((_, ci) => ci), op.hand, cardDefs, discardChoicePlan(eff, opPlan), rand);
           if (idx < 0) break;
           arriveInDiscard(op, op.hand.splice(idx, 1)[0], cardDefs, rand, log, 'hand', ap, opPlan, plan);
           discarded++;
@@ -2988,7 +3015,7 @@
         const n = literalZeroMeansAll(eff) ? ap.hand.length : Math.min(Math.max(Math.floor(a) || 1, 1), 10);
         let discarded = 0;
         for (let k = 0; k < n && ap.hand.length; k++) {
-          const idx = pickDiscardIdx(ap.hand, cardDefs, plan, rand);
+          const idx = pickDiscardIdx(ap.hand, cardDefs, discardChoicePlan(eff, plan), rand);
           arriveInDiscard(ap, ap.hand.splice(idx, 1)[0], cardDefs, rand, log, 'hand', op, plan, opPlan);
           discarded++;
         }
@@ -3075,7 +3102,7 @@
         let exiled = 0;
         for (let k = 0; k < n && op.hand.length; k++) {
           const idx = Math.floor(rand() * op.hand.length);
-          op.hand.splice(idx, 1);
+          noteExiled(op, op.hand.splice(idx, 1));
           exiled++;
         }
         tally(op, 'cards_exiled', exiled);
@@ -3099,7 +3126,7 @@
         let exiled = 0;
         for (let k = 0; k < n && ap.hand.length; k++) {
           const idx = pickDiscardIdx(ap.hand, cardDefs, plan, rand);
-          ap.hand.splice(idx, 1);
+          noteExiled(ap, ap.hand.splice(idx, 1));
           exiled++;
         }
         tally(ap, 'cards_exiled', exiled);
@@ -3118,6 +3145,7 @@
         if (!exileCount) { push(`opponent's discard pile has nothing matching to exile`); break; }
         const picked = shuffle(pool, rand).slice(0, exileCount);
         op.discard = removeOneEach(op.discard, picked);
+        noteExiled(op, picked);
         tally(op, 'cards_exiled', exileCount);
         push(`exiled ${exileCount} card${exileCount !== 1 ? 's' : ''} from opponent's discard pile (${op.discard.length} remain)`);
         break;
@@ -3134,6 +3162,7 @@
         if (!exileCount) { push(`discard pile has nothing matching to exile`); break; }
         const picked = shuffle(pool, rand).slice(0, exileCount);
         ap.discard = removeOneEach(ap.discard, picked);
+        noteExiled(ap, picked);
         tally(ap, 'cards_exiled', exileCount);
         push(`exiled ${exileCount} card${exileCount !== 1 ? 's' : ''} from your own discard pile (drawback)`);
         break;
@@ -3444,7 +3473,7 @@
             && !entryExcluded(e, cardDefs, eff.exclude_tags)
             && !entryLacksRequired(e, cardDefs, eff.only_tags));
           if (!pool.length) break;
-          const t = selectUtilizeTarget(pool, cpref, rand, cardDefs);
+          const t = selectUtilizeTarget(pool, cpref, rand, cardDefs, plan?.utilize_rewarded_first === true);
           t.utilized = true;
           push(`utilized ${cardDefs[t.card_id]?.name || t.card_id}`);
           firePassives(ap, 'on_utilized', ap, op, rand, cardDefs, log, fromPassive, plan, opPlan, t);
@@ -3488,7 +3517,7 @@
             && !entryLacksRequired(e, cardDefs, eff.only_tags)
             && !(selfU && (!source || e.iid !== source.iid)));
           if (!pool.length) break;
-          const t = selectUtilizeTarget(pool, cpref, rand, cardDefs);
+          const t = selectUtilizeTarget(pool, cpref, rand, cardDefs, plan?.utilize_rewarded_first === true);
           t.utilized = true;
           push(`utilized ${cardDefs[t.card_id]?.name || t.card_id}${selfU ? ' (itself)' : ''}`);
           firePassives(ap, 'on_utilized', ap, op, rand, cardDefs, log, fromPassive, plan, opPlan, t);
@@ -3681,7 +3710,7 @@
         const n = literalZeroMeansAll(eff) ? ap.hand.length : Math.min(10, Math.max(1, Math.floor(a) || 1));
         if (ap.hand.length < n) { push(`not enough cards in hand to discard ${n} — effect skipped`); break; }
         for (let i = 0; i < n; i++) {
-          const idx = pickDiscardFrom(ap.hand.map((_, ci) => ci), ap.hand, cardDefs, plan, rand);
+          const idx = pickDiscardFrom(ap.hand.map((_, ci) => ci), ap.hand, cardDefs, discardChoicePlan(eff, plan), rand);
           if (idx < 0) break;
           arriveInDiscard(ap, ap.hand.splice(idx, 1)[0], cardDefs, rand, log, 'hand', op, plan, opPlan);
         }
@@ -3723,6 +3752,7 @@
         for (let i = 0; i < n; i++) {
           const cid = selectPileCard(pool, cpref, cardDefs, rand);
           pool.splice(pool.indexOf(cid), 1);
+          noteExiled(ap, [cid]);
         }
         ap.discard = pool;
         tally(ap, 'cards_exiled', n);
@@ -3937,7 +3967,7 @@
             tally(op, 'cards_exiled', 1);
             push(`exiled ${cardDefs[t.card_id]?.name || t.card_id} [${tag}]`);
             fireLeaveTrigger(t, op, ap, rand, cardDefs, log, undefined, opPlan, plan);
-            championLeave(op, t.card_id, log, cardDefs); // champion redirects to its zone; anyone else just vanishes
+            if (!championLeave(op, t.card_id, log, cardDefs) && !t.isToken) noteExiled(op, [t.card_id]); // champion redirects to its zone; anyone else just vanishes
           }
           op.board = op.board.filter(c => !toExile.includes(c));
         }
@@ -3951,7 +3981,7 @@
               tally(ap, 'cards_exiled', 1);
               push(`exiled your ${cardDefs[t.card_id]?.name || t.card_id} [${tag}]`);
               fireLeaveTrigger(t, ap, op, rand, cardDefs, log, undefined, plan, opPlan);
-              championLeave(ap, t.card_id, log, cardDefs);
+              if (!championLeave(ap, t.card_id, log, cardDefs) && !t.isToken) noteExiled(ap, [t.card_id]);
             }
             ap.board = ap.board.filter(c => !toExileOwn.includes(c));
           }
@@ -4282,7 +4312,8 @@
             const cid = pool[Math.floor(rand() * pool.length)];
             const nm  = cardDefs[cid]?.name || cid;
             if (rDest === 'play') {
-              reanimateOne(rTo, rFoe, cid, cardDefs, rand, log, 'thin air', false, rPlan, rFoePlan, rOpp);
+              if (boardFull(rTo)) push(`  ${nm} not manifested: board is full (${MAX_BOARD_PERMANENTS} permanents)`);   // v4.83
+              else reanimateOne(rTo, rFoe, cid, cardDefs, rand, log, 'thin air', false, rPlan, rFoePlan, rOpp);
             } else if (rDest === 'hand') {
               rTo.hand.push(cid);
               push(`manifested ${nm} into ${rWho} hand`);
@@ -4309,8 +4340,10 @@
           // presence, and pushing one onto a board parks it there forever
           // with no hp and nothing that can remove it.
           if (!isPermanent(mdef)) { push(`  ${mName} is not a permanent — cannot manifest it into play`); break; }
-          for (let i = 0; i < amt; i++)
+          for (let i = 0; i < amt; i++) {
+            if (boardFull(mTo)) { push(`  ${mName} not manifested: board is full (${MAX_BOARD_PERMANENTS} permanents)`); break; }   // v4.83
             reanimateOne(mTo, mFoe, eff.card_id, cardDefs, rand, log, 'thin air', false, mPlan, mFoePlan, mOpp);
+          }
         } else if (mDest === 'hand') {
           for (let i = 0; i < amt; i++) mTo.hand.push(eff.card_id);
           push(`manifested ${amt}x ${mName} into ${mWho} hand`);
@@ -5269,7 +5302,11 @@
     let clean = false;
     for (const bc of entries) {
       if (clean && skippable && !printsTrigger(bc, event, cardDefs)) continue;
-      fireTriggerOn(bc, event, ap, op, rand, cardDefs, log, plan);
+      // v4.84: opPlan was dropped here (in all four engines), so an effect fired
+      // by a board trigger -- each_turn, end_of_turn, each_opponent_turn,
+      // turn_start, after_combat -- saw no opponent plan: a discard_opponent
+      // from one ignored the victim's discard_priority (v4.06) and picked at random.
+      fireTriggerOn(bc, event, ap, op, rand, cardDefs, log, plan, opPlan);
       const d1 = pruneBoard(ap, op, rand, cardDefs, log, plan, opPlan);
       const d2 = pruneBoard(op, ap, rand, cardDefs, log, opPlan, plan);
       clean = !d1 && !d2;
@@ -5489,6 +5526,9 @@
   // 2026-11-22) are real removal and sort like any other card -- this list is
   // the FILLER set, not "rarity = infinite".
   const INFINITE_CARD_IDS = new Set([1, 57, 811]);
+  // v4.77: Ancient Power Station leads the hand while you control fewer than
+  // APS_LEAD_CAP of it (see the end of sortHand).
+  const APS_CARD_ID = 1, APS_LEAD_CAP = 3;
 
   function sortHand(hand, cardDefs, plan, rand, board) {
     const mode = plan?.play_priority;
@@ -5573,11 +5613,39 @@
         hand.push(...fresh, ...dupes);
       }
     }
+    // v4.77 (Ryan 2026-11-27, "the default battle plan should be generally
+    // good"): Ancient Power Station (id 1) is no longer demoted with the
+    // filler. While you control fewer than APS_LEAD_CAP non-destroyed APS,
+    // ONE APS from hand goes to the very front; any other APS in hand sits
+    // after the real cards. Filler (57, 811) is still last. card_order is
+    // untouched (the player ranked APS themselves). Measured on a full
+    // Standard round: no-plan player decks +4.3 points of win rate, none
+    // worse by more than 1.7 (pipeline/defplan, cap 3 best of 2-5).
     if (mode !== 'card_order') {
-      const nonInfiniteCards = hand.filter(cid => !INFINITE_CARD_IDS.has(+cid));
-      const infiniteCards    = hand.filter(cid => INFINITE_CARD_IDS.has(+cid));
+      const isFill = cid => +cid !== APS_CARD_ID && INFINITE_CARD_IDS.has(+cid);
+      const apsCards = hand.filter(cid => +cid === APS_CARD_ID);
+      const fill = hand.filter(isFill);
+      const rest = hand.filter(cid => +cid !== APS_CARD_ID && !isFill(cid));
+      let lead = apsCards.length ? 1 : 0;
+      if (lead) {
+        let n = 0;
+        for (const e of (board || [])) if (!e.destroyed && +e.card_id === APS_CARD_ID) n++;
+        if (n >= APS_LEAD_CAP) lead = 0;
+      }
       hand.length = 0;
-      hand.push(...nonInfiniteCards, ...infiniteCards);
+      hand.push(...apsCards.slice(0, lead), ...rest, ...apsCards.slice(lead), ...fill);
+    } else if (plan?.aps_first === true) {
+      // v4.78 battle_plan.aps_first (Ryan 2026-11-27: the Sadist should cast
+      // APS like the default does). card_order only -- every other mode does
+      // this already. While the owner controls fewer than APS_LEAD_CAP APS,
+      // the first APS in the sorted hand moves to the front; otherwise the
+      // player's own card order stands untouched.
+      const at = hand.findIndex(cid => +cid === APS_CARD_ID);
+      if (at > 0) {
+        let n = 0;
+        for (const e of (board || [])) if (!e.destroyed && +e.card_id === APS_CARD_ID) n++;
+        if (n < APS_LEAD_CAP) hand.unshift(...hand.splice(at, 1));
+      }
     }
   }
 
@@ -5640,8 +5708,22 @@
   // limitation/weakness").
   const REMOVAL_EFFECT_TYPES = new Set(['destroy_target', 'kill_target', 'destroy_random_tagged',
                                         'destroy_tagged', 'destroy_all', 'destroy_permanents_by_cost']);
+  // v4.82 (Draft Battle #42, Ryan 2026-12-01: Enemy Hive never played): a
+  // card with a RECURRING trigger of its own (each_turn, end_of_turn, ...) is
+  // never held by either target hold -- its worth does not hinge on the enter
+  // effect (Enemy Hive's symmetric bee wipe is a side effect of a bee factory).
+  // It is then also not kept at the hand limit. A NON-CREATURE with a passive
+  // that carries an effect (Nexus of Endings on_draw, Idol of All on_utilized,
+  // The World's Curse on_tag_leave) counts the same; creatures with such a
+  // passive (Corpse Spider) stay held (Ryan, 2026-12-01).
+  const RECURRING_EVENTS = new Set(['each_turn', 'end_of_turn', 'each_opponent_turn', 'after_combat', 'chapter']);
+  function hasRecurringTrigger(def) {
+    if ((def?.effects_json?.triggers ?? []).some(t => RECURRING_EVENTS.has(t?.event))) return true;
+    return !matchesSupertype(def, 'creature') && (def?.effects_json?.passives ?? []).some(p => !!p?.effect?.type);
+  }
   function removalEffectsOf(def) {
     const out = [];
+    if (hasRecurringTrigger(def)) return out;   // v4.82
     for (const t of def?.effects_json?.triggers ?? []) {
       if (t?.event === 'on_enter' && t.effect && REMOVAL_EFFECT_TYPES.has(t.effect.type)) out.push(t.effect);
     }
@@ -5675,13 +5757,195 @@
     if (!effs.length) return true;
     return effs.some(eff => removalPool(eff, op, cardDefs).some(c => !isIndestructible(c, cardDefs)));
   }
+  // ── v4.81 battle_plan.hold_effects_without_target ──────────────────────────
+  // Ryan, 2026-11-30 (Discord: Rusty Axeman entered with no enemy creature).
+  // The v4.69 removal hold covers the destroy family only; this is the SAME
+  // rule for the other enter effects that need an ENEMY permanent: damage to
+  // creatures, bounce, stun, mute and exile. A card is held while every one of
+  // its top-level on_enter effects of these types would find nothing useful:
+  // each pool mirrors its effect case, a damage effect needs an entry that is
+  // not indestructible, and a stun/mute aimed at your own side (side: 'own')
+  // is not counted. Separate switch so decks that tick the destroy hold keep
+  // playing exactly as before.
+  const TARGET_EFFECT_TYPES = new Set(['deal_damage_to_random_tagged', 'deal_damage_to_tagged',
+    'deal_damage_to_permanents_by_cost', 'deal_damage_to_random_creature', 'deal_damage_to_weakest_creature',
+    'return_opponent_permanent', 'stun_permanent', 'mute_permanent', 'exile_tagged']);
+  const TARGET_DAMAGE_TYPES = new Set(['deal_damage_to_random_tagged', 'deal_damage_to_tagged',
+    'deal_damage_to_permanents_by_cost', 'deal_damage_to_random_creature', 'deal_damage_to_weakest_creature']);
+  function targetEffectsOf(def) {
+    const out = [];
+    if (hasRecurringTrigger(def)) return out;   // v4.82
+    for (const t of def?.effects_json?.triggers ?? []) {
+      const e = t?.effect;
+      if (t?.event !== 'on_enter' || !e || !TARGET_EFFECT_TYPES.has(e.type)) continue;
+      if ((e.type === 'stun_permanent' || e.type === 'mute_permanent') && e.side === 'own') continue;
+      out.push(e);
+    }
+    return out;
+  }
+  function isTargetEffectCard(def) { return targetEffectsOf(def).length > 0; }
+  function targetEffectPool(eff, op, cardDefs) {
+    const tag = eff.tag || '';
+    const live = op.board.filter(c => !c.destroyed);
+    const tagOrType = (c, filt) => eff.tag ? entryHasTag(c, eff.tag, cardDefs) : matchesSupertype(cardDefs[c.card_id], filt);
+    const costOK = c => !eff.cost_op || matchesCostFilter(cardDefs[c.card_id], '', eff.cost_op, eff.cost_threshold || 0);
+    const creature = c => c.hp !== null && c.hp > 0 && matchesSupertype(cardDefs[c.card_id], 'creature') && !isUntargetable(c, cardDefs);
+    switch (eff.type) {
+      case 'deal_damage_to_random_tagged':
+        return live.filter(c => c.hp !== null && c.hp > 0 && !isUntargetable(c, cardDefs) && entryHasTag(c, tag, cardDefs));
+      case 'deal_damage_to_tagged':
+        return op.board.filter(c => c.hp !== null && entryHasTag(c, tag, cardDefs));
+      case 'deal_damage_to_permanents_by_cost':
+        return op.board.filter(c => c.hp !== null && c.hp > 0 && destroyByCostMatches(c, eff, cardDefs));
+      case 'deal_damage_to_random_creature':
+      case 'deal_damage_to_weakest_creature':
+        return live.filter(creature);
+      case 'return_opponent_permanent':
+        return live.filter(c => tagOrType(c, eff.target_supertype || 'permanent') && !isUntargetable(c, cardDefs));
+      case 'stun_permanent':
+        return live.filter(c => tagOrType(c, eff.target_supertype || 'permanent') && costOK(c) && !isUntargetable(c, cardDefs) && !isUnstunnable(c, cardDefs));
+      case 'mute_permanent':
+        return live.filter(c => tagOrType(c, eff.target_supertype || 'permanent') && costOK(c) && !isUntargetable(c, cardDefs) && !isUnmutable(c, cardDefs));
+      case 'exile_tagged':
+        return live.filter(c => !isUntargetable(c, cardDefs) && entryHasTag(c, tag, cardDefs) && costOK(c));
+    }
+    return [];
+  }
+  // True when the card has none of these effects, or one of them has a target.
+  function targetEffectWouldHit(def, op, cardDefs) {
+    const effs = targetEffectsOf(def);
+    if (!effs.length) return true;
+    return effs.some(eff => targetEffectPool(eff, op, cardDefs).some(c => !TARGET_DAMAGE_TYPES.has(eff.type) || !isIndestructible(c, cardDefs)));
+  }
+
+  // v4.82 (Ryan, 2026-12-01: Demon Hunter): a CREATURE whose held effects ALL
+  // hit both sides (symmetric) is not held while they would touch nothing on
+  // its owner's side either -- then it is just a body, and nothing is wasted
+  // on your own board. A symmetric wipe that would only hit you stays held.
+  function symmetricIdle(def, effs, ap, pool, cardDefs) {
+    return effs.length > 0 && matchesSupertype(def, 'creature') && effs.every(e => !!e.symmetric)
+      && effs.every(e => pool(e, ap, cardDefs).length === 0);
+  }
+  function removalHeld(def, ap, op, cardDefs) {
+    return !removalWouldHit(def, op, cardDefs) && !symmetricIdle(def, removalEffectsOf(def), ap, removalPool, cardDefs);
+  }
+  function targetEffectHeld(def, ap, op, cardDefs) {
+    return !targetEffectWouldHit(def, op, cardDefs) && !symmetricIdle(def, targetEffectsOf(def), ap, targetEffectPool, cardDefs);
+  }
+
+  // ── v4.80 battle_plan.hold_until_payable ───────────────────────────────────
+  // Ryan, 2026-11-29: "wait until a card's play bonus can be paid". A card is
+  // PAY-GATED when one of its on_enter triggers' TOP-LEVEL effects is a
+  // pay-then ability (COST_THEN_TYPES or pay_and) or carries an only_if
+  // condition. It is HELD while ANY of those abilities would do nothing if the
+  // card were played now (Ryan's D1: all of them must be payable).
+  //
+  // The check reads the state the ability will see when it fires: the card
+  // itself is on the board (a permanent can pay with itself, exactly as the
+  // effect's own pool allows) and no longer in the hand. Its own
+  // additional_cost is NOT subtracted first -- no pay-gated card pays the
+  // same resource twice once Pit Trap is fixed, and the rule stays simple.
+  //
+  // Self-enabling cards (D3): an ability AFTER an earlier on_enter effect that
+  // fetches or makes a card (tutor, create_token_copy, manifest_card,
+  // reanimate_*) is not checked, because that earlier effect can be what pays
+  // it (Envisage the Void fetches its own Scarecrow before the sacrifice).
+  // Must match validate.go's / engine.go's payGatedAbilitiesOf and
+  // abilityPayable, and validate.py's pay_gated_abilities_of / ability_payable.
+  const PAY_ENABLER_TYPES = new Set(['tutor', 'create_token_copy', 'manifest_card', 'reanimate_random_tagged', 'reanimate_tagged']);
+  function payGatedAbilitiesOf(def) {
+    const out = [];
+    let enabled = false;
+    for (const t of def?.effects_json?.triggers ?? []) {
+      if (t?.event !== 'on_enter' || !t.effect) continue;
+      const e = t.effect;
+      if (!enabled && (COST_THEN_TYPES.has(e.type) || e.type === 'pay_and'
+                       || (Array.isArray(e.only_if) && e.only_if.length > 0))) out.push(e);
+      if (PAY_ENABLER_TYPES.has(e.type)) enabled = true;
+    }
+    return out;
+  }
+  function isPayGatedCard(def) { return payGatedAbilitiesOf(def).length > 0; }
+  // fromDiscard: a gravecast play, whose card is already out of the discard
+  // and was never in the hand.
+  function abilityPayable(eff, def, cid, ap, op, cardDefs, fromDiscard) {
+    if (Array.isArray(eff.only_if) && eff.only_if.length > 0 && gateListBlocker(eff.only_if, ap, op, cardDefs)) return false;
+    if (onlyIfTargetBlocks(eff, ap, op, cardDefs)) return false;
+    const a = resolveAmount(eff, ap, op, cardDefs);
+    const clampN = () => Math.min(Math.max(Math.floor(a) || 1, 1), 10);
+    switch (eff.type) {
+      case 'utilize_and':
+      case 'sacrifice_and': {
+        const target = eff.target_supertype ?? 'permanent';
+        const count  = clampN();
+        const sac    = eff.type === 'sacrifice_and';
+        const selfFits = isPermanent(def) && matchesSupertype(def, target)
+          && !hasExcludedTag(cardDefs, cid, eff.exclude_tags)
+          && !lacksRequiredTag(cardDefs, cid, eff.only_tags)
+          && !(sac && eff.exclude_self);
+        if (eff.self) return selfFits && count <= 1;
+        const n = ap.board.filter(e => (sac ? !e.destroyed : !e.utilized)
+          && matchesSupertype(cardDefs[e.card_id], target)
+          && !entryExcluded(e, cardDefs, eff.exclude_tags)
+          && !entryLacksRequired(e, cardDefs, eff.only_tags)).length;
+        return n + (selfFits ? 1 : 0) >= count;
+      }
+      case 'pay_honor_and':   return ap.honor   >= Math.max(0, Math.floor(a) || 0);
+      case 'pay_life_and':    return ap.life    >= Math.max(0, Math.floor(a) || 0);
+      case 'pay_shields_and': return ap.shields >= Math.max(0, Math.floor(a) || 0);
+      case 'discard_and':
+        if (literalZeroMeansAll(eff)) return true;
+        return ap.hand.length - (fromDiscard ? 0 : 1) >= clampN();
+      case 'recycle_and':
+      case 'exile_discard_and':
+        if (literalZeroMeansAll(eff)) return true;
+        return ap.discard.length >= clampN();
+      case 'spend_counters_and': {
+        // A tagless or self-only spend is never held: a new card carries no
+        // counters, so holding it would hold the card forever.
+        const stag = String(eff.tag || '');
+        if (!stag || eff.self) return true;
+        let total = 0;
+        for (const e of ap.board) if (!e.destroyed && e.counters && e.counters[stag] > 0) total += e.counters[stag];
+        return total >= Math.max(1, Math.floor(a) || 1);
+      }
+      case 'pay_and': {
+        const pc = (eff.pay && typeof eff.pay === 'object') ? Object.assign({}, eff.pay) : {};
+        delete pc.effect;
+        return !costBlocker(ap, op, cardDefs, pc);
+      }
+    }
+    return true;
+  }
+  function payGatedWouldPay(def, cid, ap, op, cardDefs, fromDiscard) {
+    for (const eff of payGatedAbilitiesOf(def)) {
+      if (!abilityPayable(eff, def, cid, ap, op, cardDefs, fromDiscard)) return false;
+    }
+    return true;
+  }
+
   // Hand-limit discard (D7): a plan that holds removal keeps it -- the discard
   // comes from the non-removal cards while there are any. Same pickDiscardFrom
   // rule among them. With the flag off, or a hand of only removal / no removal,
-  // this IS pickDiscardIdx, so no existing replay moves.
+  // this IS pickDiscardIdx, so no existing replay moves. v4.80: a plan with
+  // hold_until_payable keeps its pay-gated cards the same way (Ryan's D2).
+  // v4.85 battle_plan.save_for (Fry Guy / Ryan, 2026-12-02): card ids the
+  // player saves energy for, separate from where they rank. card_order plans
+  // only -- "cards above it still play" needs the player's own list. Returns a
+  // Set of id STRINGS (the browser simulators pass ids as strings, see the
+  // card_order_hold note in playOneCard), or null when the field is off.
+  function saveForSet(plan) {
+    if (plan?.play_priority !== 'card_order' || !Array.isArray(plan?.save_for) || !plan.save_for.length) return null;
+    return new Set(plan.save_for.map(String));
+  }
+
   function pickHandLimitDiscard(hand, cardDefs, plan, rand) {
-    if (plan?.hold_removal_without_target === true) {
-      const keep = hand.map((cid, i) => isRemovalCard(cardDefs[cid]) ? -1 : i).filter(i => i >= 0);
+    const hr = plan?.hold_removal_without_target === true;
+    const hp = plan?.hold_until_payable === true;
+    const ht = plan?.hold_effects_without_target === true;   // v4.81
+    const sf = saveForSet(plan);                              // v4.85: saved cards are kept too
+    if (hr || hp || ht || sf) {
+      const keep = hand.map((cid, i) => ((hr && isRemovalCard(cardDefs[cid])) || (hp && isPayGatedCard(cardDefs[cid])) || (ht && isTargetEffectCard(cardDefs[cid])) || (sf && sf.has(String(cid)))) ? -1 : i).filter(i => i >= 0);
       if (keep.length && keep.length < hand.length) return pickDiscardFrom(keep, hand, cardDefs, plan, rand);
     }
     return pickDiscardIdx(hand, cardDefs, plan, rand);
@@ -5727,10 +5991,36 @@
         return (r > rb || (r === rb && cost(i) > cost(b))) ? i : b;
       }, candidates[0]);
     }
+    if (prio === 'custom_order') {
+      // v4.79 (Ryan, 2026-11-28): the player's OWN discard list, separate
+      // from the play order. Rank 0 is discarded first. The id 0 entry is
+      // "Other cards": every card absent from the list takes ITS rank, so a
+      // player can put the rest of the deck anywhere in the order. Without
+      // it, unlisted cards go after every listed one (Ryan's call). Among
+      // equal ranks, cheapest first; then first-wins. No card has id 0.
+      const dmap = {};
+      (plan?.discard_order ?? []).forEach((id, i) => { if (!(id in dmap)) dmap[id] = i; });
+      const otherRank = dmap[0] ?? 9999;
+      const rankOf = i => (hand[i] !== 0 && dmap[hand[i]] !== undefined) ? dmap[hand[i]] : otherRank;
+      return candidates.reduce((b, i) => {
+        const r = rankOf(i), rb = rankOf(b);
+        return (r < rb || (r === rb && cost(i) < cost(b))) ? i : b;
+      }, candidates[0]);
+    }
     // One rand() draw over the candidate list -- identical to the old
     // `rand() * hand.length` whenever the list is the whole hand, which is
     // what keeps every existing replay byte-identical with the toggle off.
     return candidates[Math.floor(rand() * candidates.length)];
+  }
+
+  // v4.84 (Ryan, 2026-12-01): a discard ABILITY may name its own choice --
+  // discard_choice "cheapest" | "costliest" | "random" on discard_self,
+  // discard_opponent and discard_and -- the way target_highest_cost steers a
+  // destroy. It replaces the deciding plan's whole discard rule (gravecast-first
+  // included) for that ability only; absent, the plan decides as before.
+  function discardChoicePlan(eff, plan) {
+    const c = eff && eff.discard_choice;
+    return (c === 'cheapest' || c === 'costliest' || c === 'random') ? { discard_priority: c } : plan;
   }
 
   function pickDiscardIdx(hand, cardDefs, plan, rand) {
@@ -5868,8 +6158,22 @@
   // still always wins -- this only reshapes what "no preference set" means
   // for creatures specifically; non-creature utilize pools (relic/
   // structure/enchantment) are untouched, still a plain random pick.
-  function selectUtilizeTarget(pool, pref, rand, cardDefs) {
+  // v4.80 battle_plan.utilize_rewarded_first. When on, a permanent that has
+  // its own "when this is utilized" bonus (an active on_self_utilized
+  // passive, e.g. Assembly Line) is chosen before anything else; the normal
+  // rule below then picks among those. Without it the default prefers the
+  // lowest-melee CREATURE, so a rewarded Relic was tapped only once no
+  // untapped creature was left (Ryan, 2026-11-29). activePassives, so a muted
+  // card -- whose bonus would not fire -- is not preferred.
+  function selfUtilizeRewarded(e, cardDefs) {
+    return (activePassives(e, cardDefs) ?? []).some(p => p.type === 'on_self_utilized' && p.effect);
+  }
+  function selectUtilizeTarget(pool, pref, rand, cardDefs, rewardFirst) {
     if (!pool.length) return null;
+    if (rewardFirst) {
+      const rw = pool.filter(e => selfUtilizeRewarded(e, cardDefs));
+      if (rw.length) pool = rw;
+    }
     if (pref && pref !== 'random') return selectTarget(pool, pref, rand, cardDefs);
     const creatures = pool.filter(e => matchesSupertype(cardDefs[e.card_id], 'creature'));
     if (!creatures.length) return pool[Math.floor(rand() * pool.length)];
@@ -6119,6 +6423,23 @@
       }
     }
 
+    // v4.85 save_for: the first card in play order that is saved for, in
+    // HAND, and short of ENERGY only (the same test as card_order_hold's).
+    // Cards before it in the order play as usual; cards after it may spend
+    // only energy that clears at end of turn. Enough energy but some other
+    // cost unmet -> no hold, so a saved card can never freeze the hand.
+    let saveAt = -1;
+    const saveSet = saveForSet(plan);
+    if (saveSet) {
+      for (let ci = 0; ci < combined.length; ci++) {
+        if (zones && zones[ci]) continue;
+        const sid = combined[ci];
+        if (!saveSet.has(String(sid))) continue;
+        const sdef = cardDefs[sid];
+        if (sdef && (ap.energy + ephemeralFor(ap, sdef)) < effectiveCost(sdef, ap, op, cardDefs, chaosCounts)) { saveAt = ci; break; }
+      }
+    }
+
     for (let ci = 0; ci < combined.length; ci++) {
       const cid = combined[ci];
       const def = cardDefs[cid];
@@ -6129,6 +6450,7 @@
       const effCost = effectiveCost(def, ap, op, cardDefs, chaosCounts,
                                     fromDiscard ? gravecastCost(def) ?? undefined : undefined);
       if (cardOrderHoldActive && effCost > ephemeralFor(ap, def)) continue;   // v4.64: a Patient card cannot ride Temp Energy past the hold
+      if (saveAt >= 0 && ci > saveAt && effCost > ephemeralFor(ap, def)) continue;   // v4.85 save_for
       // first_spend: free cards always pass; a card that would actually cost
       // energy is held (skip to the next hand card, don't abort the turn)
       // until the first paid play has ever happened.
@@ -6187,7 +6509,10 @@
         else if (!canFulfillExileDiscardCost(ap, def, playCost))           blockedBy = 'needs cards in the discard to exile';
         else if ((xb = extraCostBlocker(ap, op, cardDefs, playCost)))      blockedBy = xb;
         // v4.69: the player's own plan holds a destroy card with nothing to destroy.
-        else if (plan?.hold_removal_without_target === true && !removalWouldHit(def, op, cardDefs)) blockedBy = 'held: nothing to destroy';
+        else if (plan?.hold_removal_without_target === true && removalHeld(def, ap, op, cardDefs)) blockedBy = 'held: nothing to destroy';
+        else if (plan?.hold_effects_without_target === true && targetEffectHeld(def, ap, op, cardDefs)) blockedBy = 'held: enter effect has no target';
+        // v4.80: the player's own plan waits until every pay-then bonus can be paid.
+        else if (plan?.hold_until_payable === true && !payGatedWouldPay(def, cid, ap, op, cardDefs, fromDiscard)) blockedBy = 'held: bonus cannot be paid yet';
       }
       if (!affordable || blockedBy) {
         if (log && blockedBy && ap.blockedLogged && !ap.blockedLogged.has(cid)) {
@@ -6203,7 +6528,7 @@
       // Gravecast: playing off the discard exiles the original (a permanent
       // enters as a token copy, a spell is exiled outright). Either way a card
       // left the game, which is what cards_exiled counts.
-      if (fromDiscard) tally(ap, 'cards_exiled', 1);
+      if (fromDiscard) { tally(ap, 'cards_exiled', 1); noteExiled(ap, [cid]); }
       ap.hasPlayedFirstCard = true;
       if (effCost > 0) ap.hasSpentFirstEnergy = true;
       // Every cost line is collected here and printed right AFTER "played X"
@@ -6795,12 +7120,12 @@
   // and engine.go apply these SAME rules at payload ingest, so all four agree
   // by construction; a payload with only native types passes through unchanged.
   const PLAN_INT_FIELDS      = ['energy_hold', 'supplement_reserve', 'champion_energy_threshold'];
-  const PLAN_BOOL_FIELDS     = ['card_order_hold', 'discard_gravecast_first', 'hold_removal_without_target', 'prefer_new_names'];   // v4.69: last two
+  const PLAN_BOOL_FIELDS     = ['card_order_hold', 'discard_gravecast_first', 'hold_removal_without_target', 'prefer_new_names', 'aps_first', 'hold_until_payable', 'utilize_rewarded_first', 'hold_effects_without_target'];   // v4.69: hold_removal/prefer_new_names; v4.78: aps_first; v4.80: hold_until_payable
   const PLAN_STR_FIELDS      = ['play_priority', 'supplements', 'energy_hold_scope', 'gravecast_policy',
                                 'target_preference', 'self_target_preference', 'cost_preference',
                                 'discard_priority', 'champion_timing'];
   const PLAN_STR_LIST_FIELDS = ['type_order', 'tag_order', 'target_tag_order'];
-  const PLAN_INT_LIST_FIELDS = ['card_order'];
+  const PLAN_INT_LIST_FIELDS = ['card_order', 'discard_order', 'save_for'];   // v4.79: discard_order; v4.85: save_for
   const PLAN_KNOWN = new Set([...PLAN_INT_FIELDS, ...PLAN_BOOL_FIELDS, ...PLAN_STR_FIELDS,
                               ...PLAN_STR_LIST_FIELDS, ...PLAN_INT_LIST_FIELDS]);
   const BAD = Symbol('bad');
@@ -6977,6 +7302,9 @@
       // recordBattle (zero uses in _simSingleGame), so this costs the
       // validators nothing and needs no engine version bump.
       discardAll: p.discard.slice(),
+      // The EXILE pile, ids only like discardAll. Sent only once non-empty:
+      // most games never exile, and an empty array would ride every turn.
+      ...(p.exiled && p.exiled.length ? { exiledAll: p.exiled.slice() } : {}),
       discardTop: p.discard.slice(-3).reverse().map(id => ({
         card_id:   id,
         name:      cardDefs[id]?.name      ?? String(id),

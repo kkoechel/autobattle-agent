@@ -65,6 +65,18 @@ import org.junit.runner.RunWith
  * for. The v4.70 and v4.71 asks were superseded unbuilt, so no fixture exists
  * for either; `payload_v472` is the only witness that the AAR is not 4.69.
  *
+ * ## 2026-12-04, v4.85 -- the SAME one of eleven moves, again
+ *
+ * `payload.json` goes `6ac148d4...` -> `69a21760...` across 4.77-4.85 and
+ * the other ten are byte-identical. Nine engine versions, eight of them
+ * behavioural (4.79 custom discard order, 4.80 hold_until_payable, 4.82
+ * hold switches, 4.83 the 500-permanent board ceiling, 4.84 board triggers
+ * passing the opponent's plan, 4.85 save_for), and the only fixture that
+ * notices is the broad one nobody designed to notice anything. Four
+ * witnesses agreed on all eleven before these were written: cmd/parity,
+ * cmd/mobilecheck (the bind surface, reporting 4.85), the league's own
+ * validate_linux_amd64 v4.85 copied off subgames, and the served JS.
+ *
  * ## 2026-11-24, v4.76 -- and TEN OF ELEVEN FIXTURES ARE BLIND TO IT
  *
  * This build crosses 4.73, 4.74 and 4.75 as well, and exactly one digest
@@ -88,13 +100,13 @@ import org.junit.runner.RunWith
 class EngineParityTest {
 
     /** Keep in step with android/app/libs/engine.aar.json and ENGINE.md. */
-    private val engineVersion = "4.76"
+    private val engineVersion = "4.85"
 
     private data class Fixture(val asset: String, val matches: Int, val digest: String)
 
     private val fixtures = listOf(
         Fixture("payload.json", 1491,
-            "6ac148d4a7067324d7aed3b59af88388de41ae86f6cf52eceab34e4c96fbb2aa"),
+            "69a21760d29f0824d5922f571320217207866515bd35204274eab443e19a5b32"),
         Fixture("payload_v460.json", 120,
             "b303ea8872bf6807ff218f1a7b20c54b574f0d66505632a3da7b4128ae0a9055"),
         Fixture("payload_v461.json", 80,

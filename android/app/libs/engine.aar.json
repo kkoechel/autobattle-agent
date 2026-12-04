@@ -1,10 +1,10 @@
 {
-  "version": "4.76",
-  "source_commit": "dd1b394",
-  "source_tree": "f0a3efe29803b6589f26d9b150d179e2e6adad9c",
+  "version": "4.85",
+  "source_commit": "1ce0286",
+  "source_tree": "51ee2c8edf723933a519432f7de793ad06df4a46",
   "source_repo": "autobattle.online",
-  "built": "2026-11-24",
-  "sha256": "d87a37283f04249e9314823197609b13c39ab71c9761a4ce2c92c8f2c6e1b7a3",
+  "built": "2026-12-04",
+  "sha256": "2cba288f293027aade46ec23f50760c95eb3170d17fc7f80078444ad94e4f24c",
   "note": "The AAR itself is gitignored (2MB binary). This file is tracked so a stale or unexpected engine is detectable; tools/check_engine_parity.sh verifies both the checksum and the version against the live league. source_tree is the engine subtree, not HEAD -- HEAD moves for unrelated commits. js_sha256 is sha256 of js/battle-engine.js AT source_commit: the app compares the live file against it to decide whether this AAR is still current, and gradle reads both fields into BuildConfig so this stays the single source of truth.",
-  "js_sha256": "9d768f30a3cf7aca68974de1d55feac1750c95cc80a57a6f11c42eef2391ebbb"
+  "js_sha256": "b1c1a7d7cef1fc37ffceac09cd0a74338c8b9499bf7f928b9ddcb23f494a07f3"
 }

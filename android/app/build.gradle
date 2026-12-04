@@ -168,8 +168,28 @@ android {
         // button rendering under the Paragon in portrait. A second 48
         // would be two binaries under one identity again, and the phone
         // would read "1.37-dev" for both. 49 is 48 plus that fix.
-        versionCode 49
-        versionName "1.38"
+        //
+        // 51 is the first of these meant for PLAY, so the first that is
+        // not the dev variant: applicationId online.autobattle.agent,
+        // label "Cardbattle", no suffix. 49 is spent on the .dev sideload
+        // where the +7 fix was tested, and 50 was a bundle built on a
+        // droplet before Ryan asked for the AAR to be rebuilt -- spent
+        // too, by the rule above, which does not care that it was never
+        // signed or uploaded.
+        //
+        // Play has seen exactly ONE build of this id: 41 (1.30), internal
+        // testing, 10-31, carrying engine 4.54. Testers jump 4.54 -> 4.85.
+        //
+        // AND THE AAR IS 4.85, rebuilt the same day from 1ce0286 (engine
+        // subtree 51ee2c8e) because Ryan asked for it before the upload.
+        // That inverts what 47's router does here: js/battle-engine.js has
+        // not changed since that engine commit, so the live file hashes
+        // b1c1a7d7 and so does this AAR's js_sha256 -- the shas AGREE, the
+        // router picks Go, and the app gets its speed back instead of
+        // measuring through the server's JS. PARITY OK, run against the
+        // league immediately before the bundle.
+        versionCode 51
+        versionName "1.40"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
         // THE AAR'S PROVENANCE, READ FROM ITS OWN METADATA.

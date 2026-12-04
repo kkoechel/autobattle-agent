@@ -33,6 +33,9 @@ import java.security.MessageDigest
  * by running a canary through it: a fixed canary only ever detects the change
  * it was built for.
  *
+ * 2026-12-04: and it moved again, `6ac148d4...` -> `69a21760...`, across the
+ * nine versions to 4.85. Still the only one of the eleven that moves.
+ *
  * 2026-11-24: ONE of them can now tell 4.72 from 4.76 -- `payload.json`, the
  * broad 1,491-match fixture, which v4.75 moved to `6ac148d4...`. The ten
  * built for a specific change still cannot, which is the same lesson from the
@@ -40,8 +43,8 @@ import java.security.MessageDigest
  * to witness anything.
  *
  * androidTest/assets/battle-engine.js is pinned so this test is hermetic:
- * sha256 9d768f30a3cf7aca68974de1d55feac1750c95cc80a57a6f11c42eef2391ebbb,
- * 442,610 bytes, autobattle.online dd1b394 (v4.76), re-pinned 2026-11-24.
+ * sha256 b1c1a7d7cef1fc37ffceac09cd0a74338c8b9499bf7f928b9ddcb23f494a07f3,
+ * 463,032 bytes, autobattle.online 1ce0286 (v4.85), re-pinned 2026-12-04.
  * Taken from the main repo at that commit rather than over HTTP, because the
  * two were first proven identical: `GET /api/v1/engine` declares exactly this
  * sha for the file it serves. Re-pin when the engine moves, and re-derive
@@ -56,7 +59,7 @@ class JsEngineParityTest {
     /** The same table as EngineParityTest. If one changes, both must. */
     private val fixtures = listOf(
         Fixture("payload.json", 1491,
-            "6ac148d4a7067324d7aed3b59af88388de41ae86f6cf52eceab34e4c96fbb2aa"),
+            "69a21760d29f0824d5922f571320217207866515bd35204274eab443e19a5b32"),
         Fixture("payload_v460.json", 120,
             "b303ea8872bf6807ff218f1a7b20c54b574f0d66505632a3da7b4128ae0a9055"),
         Fixture("payload_v461.json", 80,
@@ -80,7 +83,7 @@ class JsEngineParityTest {
     )
 
     private val pinnedEngineSha =
-        "9d768f30a3cf7aca68974de1d55feac1750c95cc80a57a6f11c42eef2391ebbb"
+        "b1c1a7d7cef1fc37ffceac09cd0a74338c8b9499bf7f928b9ddcb23f494a07f3"
 
     private fun assetBytes(name: String): ByteArray =
         InstrumentationRegistry.getInstrumentation().context.assets
