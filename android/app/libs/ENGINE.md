@@ -601,3 +601,52 @@ itself is unrun, and the on-device leg (that the arm64 `.so` in the bundle is
 the one just built) is unproven for this build.
 
 The upload stays Ryan's.
+
+### 2026-12-04, later: the suite DID run — 49/49, over a reverse SSH tunnel
+
+The "needs Gradle and the phone on one machine" limit above is not real. A
+reverse tunnel puts the laptop's adb server on the droplet's own `:5037`:
+
+```sh
+ssh -N -R 5037:localhost:5037 -o ExitOnForwardFailure=yes root@<droplet>
+```
+
+ddmlib and `adb` on the droplet then connect to `127.0.0.1:5037` as usual and
+drive the phone plugged into the laptop. Copy the LAPTOP's `adb` binary over
+`/opt/android-sdk/platform-tools/adb` first: a client/server version mismatch
+makes adb kill the server it reached — through the tunnel, that is the
+laptop's server, and the phone vanishes mid-run. Never run `adb start-server`
+on the droplet. **`connectedAndroidTest` with NO FLAGS**, as always.
+
+**First run: 47/49.** Both failures in `HarnessParityTest` —
+`perSeedWinsMatchTheReference` (seed 424242 expected 65, was 64) and
+`reproducesThePythonHarnessExactly` (expected 63.666…, was 63.285…).
+
+**They were a stale golden, and that is a SIXTH site this file's checklist
+does not name.** `androidTest/assets/reference.json` was stamped `v4.72`;
+15 of its 21 seeds moved by 4.85. 11-24's 49/49 did not catch it because
+4.73–4.76 happen not to move these numbers, so the fixture stayed
+*accidentally* correct — a golden can be stale and green at the same time.
+
+Regenerated per the test's own instruction (`tools/regen_reference.py`,
+which drives abagent's harness through `validate_linux_amd64` — byte-identical
+to the league's binary, sha `18f11b3f…`). The bar that file sets for
+regenerating a golden was met before accepting it: **the Python harness at
+4.85 reproduces the device's numbers to the last digit** — mean
+`63.285714285714285` and seed 424242 = 64, exactly what the phone reported as
+"was". A harness whose payload building or folding had regressed could not do
+that, so this is drift and not a port bug.
+
+**Second run: 49/49, `GRADLE_EXIT=0`.** Before and after, `dumpsys` says
+`online.autobattle.agent` is versionCode 40 / `firstInstallTime` 2026-10-17
+and `online.autobattle.agent.dev` is 51 / 2026-11-11 — untouched — and
+`online.autobattle.agent.debug` is gone, uninstalled by the task as designed.
+
+**The six sites that move on an engine bump**: `engine.aar.json`, both
+`Fixture` tables, `EngineParityTest.engineVersion`,
+`JsEngineParityTest.pinnedEngineSha`, `androidTest/assets/battle-engine.js`,
+and **`androidTest/assets/reference.json`**.
+
+Note on order: versionCode 51 went to Play BEFORE this run finished. The
+tests passing after an upload is better than not running them, and worse than
+running them first.
