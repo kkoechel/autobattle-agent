@@ -113,9 +113,27 @@ Nice=10
 CPUWeight=20
 IOWeight=20
 
-# The droplet has NO SWAP, so an unbounded process is an OOM, not a slowdown.
-# The validator itself peaks around 17MB; the cap is for the Python side.
-MemoryHigh=400M
+# The droplet HAS 2G of swap since 2026-12-04, so the premise of the line
+# below ("no swap, so an unbounded process is an OOM, not a slowdown") no
+# longer holds. MemoryHigh is GONE on purpose:
+#
+# On 2026-12-04 this unit sat at 431MiB -- 31 over MemoryHigh, 169 under
+# MemoryMax -- and the kernel throttled it in mem_cgroup_handle_over_high
+# 113,000+ times. With no swap there was nothing to reclaim, so "throttle
+# until it frees memory" meant "stall forever": 12 seconds for one mmap,
+# 9 minutes of CPU across a 50-minute wall, then killed by TimeoutStartSec.
+# Five runs died that way in one day and 13 of 22 ran over 30 minutes.
+# A soft limit that cannot be satisfied is worse than no limit: the run is
+# lost either way, but this way it holds a serialise slot for 50 minutes.
+# MemoryMax still bounds it -- over 600M it is OOM-killed promptly, which
+# frees the slot. The validator itself peaks around 17MB; this is the Python.
+#
+# PROVEN ON THE LIVE HANG: the deadlocked run of 22:06 was in state D at
+# 22:35 with 12.07s of CPU and no log line since 22:18. Swap was added at
+# 22:43; by 22:45 it was state R, 26.74s of CPU, 41MB swapped, and logging
+# again. The other abagent units keep MemoryHigh -- with swap their
+# throttling degrades instead of deadlocking, and none has been measured
+# over it.
 MemoryMax=600M
 
 # Only needs its own tree and the network.
