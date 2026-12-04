@@ -437,13 +437,27 @@ private fun orientCss(arenaDp: Int, portrait: Boolean, flip: Boolean,
        it stays beside the buttons and costs no height. */
     val headroom =
         "#ctl{flex-wrap:wrap}" +
-        "#ctl #seek{order:-1;min-width:0;" +
-        // THE MARGIN IS WHAT KEEPS THE LINE TO ITSELF. Sized at
-        // calc(100% - head) alone it left exactly the head's width free, and
-        // two of the four transport buttons wrapped up into that gap -- under
-        // the figure. Basis plus margin fills the line, so the buttons have
-        // nowhere to go but the next one.
-        "flex:0 0 calc(100% - ${reserve}px);margin-right:${reserve}px}" +
+        /* THE BAR AND +7 TRAVEL TOGETHER, IN A ROW OF THEIR OWN.
+           This was `#seek{flex:0 0 calc(100% - head);margin-right:head}`:
+           basis plus margin filled the line so the transport buttons had
+           nowhere to go but the next one -- a basis of calc(100% - head)
+           ALONE left exactly the head's width free and two of them wrapped up
+           into it, under the figure.
+           That arithmetic held for one element and broke the moment +7 was
+           added. MEASURED on the S22, 2026-12-04: the four transport buttons
+           already end at 179dp of the 181dp that is clear of the figure, so
+           the fifth rendered UNDER the Paragon's hair and could not be
+           tapped. (It worked -- landscape proved turn 1 -> 8 -> end -- it
+           just could not be reached in portrait.)
+           A wrapper states the intent instead of encoding it in a sum: the
+           row is one flex item at 100%, it reserves the figure as PADDING,
+           and the bar takes whatever is left beside +7. Nothing to recompute
+           when another control appears, and when +7 hides itself for an
+           older replay2.js the bar simply grows back. */
+        "#ctl .seekrow{order:-1;flex:0 0 100%;box-sizing:border-box;display:flex;" +
+        "align-items:center;gap:6px;min-width:0;padding-right:${reserve}px}" +
+        "#ctl .seekrow #seek{flex:1 1 auto;min-width:0}" +
+        "#ctl .seekrow #skip7{flex:0 0 auto}" +
         (if (portrait) "#ctl .pos{flex:0 0 100%;min-width:0;text-align:left}" else "")
 
     val chrome = if (portrait) CHROME_DP else CHROME_LAND_DP
@@ -617,8 +631,10 @@ private fun page(
   <button id="back" title="Step back">&#9664;</button>
   <button id="play" title="Play or pause">&#9654;</button>
   <button id="fwd" title="Step forward">&#9654;|</button>
-  <button id="skip7" title="Skip ahead 7 turns" style="display:none">+7</button>
-  <input id="seek" type="range" min="0" max="1" value="0">
+  <div class="seekrow">
+    <input id="seek" type="range" min="0" max="1" value="0">
+    <button id="skip7" title="Skip ahead 7 turns" style="display:none">+7</button>
+  </div>
   <span class="pos" id="pos"></span>
 </div>
 <div class="ctl" id="spd" style="display:none">

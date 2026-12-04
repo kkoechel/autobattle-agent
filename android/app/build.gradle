@@ -144,8 +144,32 @@ android {
         // gap and not just a slow one. From 47 on, an AAR behind the league
         // costs SPEED: the app hashes the live engine and runs the server's JS
         // when its own is stale. That is what makes the next rebuild unhurried.
-        versionCode 47
-        versionName "1.36"
+        //
+        // 48 on 2026-12-04. 47 IS SPENT: it was built on a droplet on
+        // 11-28 and sideloaded, so a second 47 would be the two-binaries-
+        // one-identity bug the note above keeps warning about -- and the
+        // phone would still read "1.36-dev", which is exactly how the
+        // wrong build gets trusted. Assume a built code is spent.
+        //
+        // What 48 adds over 47: the Kotlin castability port, finally RUN
+        // (b385ab2); the nightsweets expansion (f2281ee); and the replay
+        // screen following main's viewer forward -- +7 'skip ahead 7
+        // turns', real player names instead of PLAYER 1/2, and the two new
+        // tablet CSS rules that land in the landscape letterbox (ec1408b).
+        //
+        // THE AAR IS STILL 4.76, AND THAT IS WHAT 47's ROUTER WAS FOR. The
+        // live js/battle-engine.js hashes b1c1a7d7 against this AAR's
+        // js_sha256 9d768f30, so the engine router runs the server's JS
+        // (4.85) and the stale AAR costs speed, not correctness. Rebuilding
+        // the AAR stays Ryan's call, which is the freedom 47 bought.
+        //
+        // 49 the same afternoon, and for the same rule: 48 was built,
+        // signed and INSTALLED on the S22, where testing found the +7
+        // button rendering under the Paragon in portrait. A second 48
+        // would be two binaries under one identity again, and the phone
+        // would read "1.37-dev" for both. 49 is 48 plus that fix.
+        versionCode 49
+        versionName "1.38"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
         // THE AAR'S PROVENANCE, READ FROM ITS OWN METADATA.
