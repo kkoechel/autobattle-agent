@@ -291,11 +291,29 @@ private fun orientCss(arenaDp: Int, portrait: Boolean, flip: Boolean,
         ".r2-pile-v{font-size:.7rem}" +
         ".r2-pile-k{font-size:.42rem}" +
         ".r2-badge{font-size:.7rem}" +
+        /* THE COUNTER CHIPS ARE NEW FURNITURE WITH A TABLET RULE OF THEIR
+           OWN. main 56c047c (2026-11-30) draws a column of counter chips
+           OVER the card art, and sizes them
+           `@media (min-width:560px){.r2-ctr{font-size:.72rem}}` -- which
+           this letterbox matches, for the same reason the tiles and the
+           hand rail above do. On a board half a phone tall a Saga's
+           label at that size covers the art it is counting. */
+        ".r2-ctr{font-size:.5rem;padding:0 2px;gap:1px}" +
+        ".r2-ctrs{gap:1px}" +
         ".r2-bubble{font-size:.6rem;padding:.16rem .32rem}" +
         // The bubbles follow the row they are meant to clear. With the row
         // this short, 52px left a gap; with the row at its tablet size they
         // sat inside it.
         ".r2-half--top .r2-bubbles,.r2-half--bottom .r2-bubbles{top:38px}" +
+        /* AND THEY ARE NOW ANCHORED TO THE PILE RAIL'S WIDTH, which this
+           page changes. main f21d43f (Draft Battle #46) moved them clear
+           of the DECK / DISC rail so a mill deck's deck count stays
+           readable -- `.r2-bubbles{left:calc(40px + .5rem)}`, and 50px at
+           min-width:560px, which this letterbox matches. The rail here is
+           32px (above), so the stock rule starts the bubbles 26px past
+           the rail it is clearing and narrows them for nothing. Anchored
+           to the width this page actually uses. */
+        ".r2-bubbles{left:calc(32px + .4rem)}" +
         /* The centre overlays are sized for a portrait board. Over a 340px
            viewport the damage figure and the spell card covered the seam --
            which in landscape is where one half's stats end and the other's
@@ -497,8 +515,22 @@ private fun page(
     // is A -- not which one is yours.
     val a = if (youFirst) mine else rival
     val b = if (youFirst) rival else mine
-    val aName = JSONObject.quote(a.name.ifBlank { "Deck A" })
-    val bName = JSONObject.quote(b.name.ifBlank { "Deck B" })
+    // REAL NAMES INSTEAD OF "PLAYER 1" AND "PLAYER 2".
+    //
+    // main f21d43f (Draft Battle #46) gave the viewer `opts.names`, a
+    // [player 1, player 2] pair shown wherever it used to say Player 1/2.
+    // Indexed by the ENGINE's player index -- the same index `youAreSlot`
+    // carries -- so it is ordered by seat, not by which side is yours.
+    //
+    // "You" rather than your deck's name, which is what this screen has
+    // to hand: `mine.name` is a deck name (a bench name, or the round's
+    // `deck_name`) while `rival.name` is the opponent's HANDLE, and one
+    // of each reads as two different kinds of thing facing each other.
+    // These two values were computed here and used nowhere since 10-26,
+    // waiting for exactly this option to exist.
+    val youName = JSONObject.quote("You")
+    val rivalName = JSONObject.quote(rival.name.ifBlank { "Your rival" })
+    val namesJs = if (youFirst) "[$youName,$rivalName]" else "[$rivalName,$youName]"
     val planA = (a.battlePlan ?: JSONObject()).toString()
     val planB = (b.battlePlan ?: JSONObject()).toString()
     val seed2 = (seed.toLong() xor 0x80000000L) and 0xFFFFFFFFL
@@ -585,6 +617,7 @@ private fun page(
   <button id="back" title="Step back">&#9664;</button>
   <button id="play" title="Play or pause">&#9654;</button>
   <button id="fwd" title="Step forward">&#9654;|</button>
+  <button id="skip7" title="Skip ahead 7 turns" style="display:none">+7</button>
   <input id="seek" type="range" min="0" max="1" value="0">
   <span class="pos" id="pos"></span>
 </div>
@@ -701,6 +734,8 @@ private fun page(
       v = new window.ReplayV2(arena, {
         turnData: rec.turnData, lines: rec.lines, cardDefs: defs,
         maxLife: 100,
+        // [player 1, player 2], by seat. See `namesJs`.
+        names: $namesJs,
         // recordBattle's own {winner, reason}, so the end panel states the
         // result from the engine rather than inferring it from the log.
         result: rec.result || null,
@@ -725,6 +760,16 @@ private fun page(
     document.getElementById('first').onclick = function () { v.seek(0); };
     document.getElementById('back').onclick  = function () { v.seek(Math.max(0, v.idx - 1), true); };
     document.getElementById('fwd').onclick   = function () { v.seek(Math.min(v.events.length - 1, v.idx + 1), true); };
+    /* +7, Ryan 2026-12-04: "skip ahead 7 turns" on every battle
+       visualizer. main d5cdea5 put ReplayV2.skipTurns(n) in the viewer and
+       the button in game/testviewer.php, whose controls these mirror.
+       SHOWN ONLY WHEN THE METHOD IS THERE: this page runs whatever
+       replay2.js the site serves at the moment it opens, so a phone on an
+       older cached copy would otherwise get a button that does nothing. */
+    var sk = document.getElementById('skip7');
+    if (typeof v.skipTurns === 'function') {
+      sk.style.display = ''; sk.onclick = function () { v.skipTurns(7); };
+    } else { sk.style.display = 'none'; }
     play.onclick = function () { v.playing ? v.pause() : v.play(); };
     seek.oninput = function () { v.seek(parseInt(seek.value, 10), true); };
     Array.prototype.forEach.call(document.querySelectorAll('#spd button'), function (b) {
