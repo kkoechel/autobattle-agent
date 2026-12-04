@@ -6,10 +6,65 @@ built artefact against the live league before a release.
 
 | | |
 |---|---|
-| engine version | **4.76** |
-| built from | `autobattle.online` commit `dd1b394`, `Engine 4.76: large boards run several times faster, results unchanged` (engine subtree `f0a3efe`) |
-| built on | 2026-11-24 |
+| engine version | **4.85** |
+| built from | `autobattle.online` commit `1ce0286`, `Engine v4.85: battle_plan.save_for` (engine subtree `51ee2c8e`) |
+| built on | 2026-12-04 |
 | built by | `shell/engine/build_aar.sh`, extracted with `git archive` so the main repo is never touched |
+
+## The release checklist
+
+Ordered; work down it. Every "why" is in the dated entries below, and each
+step here cost something to learn.
+
+1. **Target the LEAGUE, not HEAD.** `ssh subgames
+   /opt/abagent/bin/validate_linux_amd64 --version` is the version to build.
+   The shelf life of a build here is about a day.
+2. **Build the AAR on the LAPTOP** -- `gomobile bind` is a Go build and only
+   Gradle needs a droplet. See the section below.
+3. **Update the SIX pinned sites.** The list in the 2026-11-23 entry says
+   five and is one short; `androidTest/assets/reference.json` is the sixth,
+   regenerated with `python3 tools/regen_reference.py`. Grep the tree for the
+   OLD version string and the OLD shas, and expect more sites than any list
+   names.
+4. **Witness the digests before writing them down** -- `cmd/parity --hash`,
+   `cmd/mobilecheck`, the league's own `validate_linux_amd64` (copy it off
+   subgames rather than running fixtures there: the fleet is serialised with
+   flock), and the served JS under `node`. Positive-control the comparison so
+   "identical" is a result and not a constant.
+5. **`tools/check_engine_parity.sh`** -- PARITY OK.
+6. **Run the instrumented suite on the real phone, BEFORE the bundle.** This
+   is the step that was skipped for years because "Gradle and the phone must
+   be on one machine". They need not be:
+
+   ```sh
+   # on the laptop, phone on USB, leave it running
+   ssh -N -R 5037:localhost:5037 -o ExitOnForwardFailure=yes root@<droplet>
+   ```
+
+   The droplet's `127.0.0.1:5037` is then the laptop's adb server and ddmlib
+   finds the phone with no configuration. **Copy the laptop's `adb` binary
+   over `/opt/android-sdk/platform-tools/adb` first**: a client/server version
+   mismatch makes adb kill the server it reached, which through the tunnel is
+   the laptop's, and the phone vanishes mid-run. Never `adb start-server` on
+   the droplet. Then `./gradlew --no-daemon connectedAndroidTest` with **NO
+   FLAGS** -- it uninstalls the applicationId it is pointed at, and with no
+   flags that is the disposable `.debug` package. `-PdevId` would take
+   ParityProbe's token and `-PprodId` Ryan's league account, both
+   unrecoverable. Read `dumpsys` for both real packages before and after.
+   About 5 minutes cold, 1m30s on a re-run.
+7. **Build the bundle on a droplet** -- `bundleRelease`, no `-PdevId`.
+8. **Verify the bundle**: no `agent.dev`/`Cardbattle (dev)` string; the
+   `.so` byte-identical to the AAR's; versionCode decoded out of the protobuf
+   manifest with `bundletool dump manifest`, not trusted from build.gradle.
+9. **Sign locally with `jarsigner`** -- an AAB is a JAR, so not `apksigner`,
+   and not `-verify -strict`: an upload key is self-signed and all three of
+   its warnings are expected. Confirm `CN=AutoBattle`, SHA-256 `8F:98:FC:0C…`.
+10. **`check_engine_parity.sh` again, immediately before handover.** It moves
+    under you; this has caught it more than once.
+11. **The upload is Ryan's.** A versionCode is spent the moment it is BUILT,
+    whether or not it was signed, installed or uploaded.
+12. Refresh `.dev` on the phone at the same code -- `assembleRelease -PdevId`
+    then `adb install -r`; check `firstInstallTime` is unchanged afterwards.
 
 ## Build it from the engine source at the version the league scores with
 
@@ -382,6 +437,10 @@ missing two of them until 2026-11-24, when the device suite failed on both:
 
 Grep the tree for the OLD version string and the OLD sha before building, and
 expect to find more sites than this list names.
+
+**And there were.** This list is SIX: `androidTest/assets/reference.json` is
+the sixth, found on 2026-12-04 when it failed at 4.85 still stamped `v4.72`.
+Its own closing sentence predicted it. See the checklist at the top.
 
 ### Known cost, not yet paid down
 
