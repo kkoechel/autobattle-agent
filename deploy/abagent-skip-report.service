@@ -1,0 +1,37 @@
+[Unit]
+Description=abagent fleet skip-rate report — writes a dated report, changes nothing
+Documentation=file:/usr/local/bin/abagent-skip-report
+# Read-only: it reads the journal and writes a text file. It must never be a
+# reason the fleet is slower, so it does NOT go through abagent-serialise and
+# does not take a lock slot -- taking one would make the measuring instrument
+# compete with the thing it measures.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/abagent-skip-report
+
+# A journal read on a 1-vCPU box shared with four live sites. Bottom of every
+# queue: this is the least urgent work here and has no deadline at all.
+Nice=19
+CPUWeight=5
+IOWeight=5
+
+# Generous, because the only cost of overrunning is a missing report, but
+# bounded, because an unbounded oneshot can hold a unit "activating" forever.
+TimeoutStartSec=600
+
+# No MemoryHigh, for the reason recorded in abagent.service: a soft limit makes
+# the kernel throttle in mem_cgroup_handle_over_high until it can reclaim, which
+# on this box has meant stalling to the wall instead of failing. This process is
+# a few MB of Python either way.
+MemoryMax=200M
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+# It must write the report, so /var/log is not read-only.
+ProtectSystem=full
+ReadWritePaths=/var/log/abagent-skip-reports
+
+[Install]
+WantedBy=multi-user.target

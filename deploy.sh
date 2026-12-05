@@ -34,7 +34,9 @@ rsync -az --delete -e "ssh -i $KEY -o IdentitiesOnly=yes" \
   --exclude '__pycache__' \
   abagent/ "root@$HOST:$DEST/abagent/"
 rsync -az -e "ssh -i $KEY -o IdentitiesOnly=yes" \
-  deploy/abagent.service deploy/abagent.timer "root@$HOST:/etc/systemd/system/"
+  deploy/abagent.service deploy/abagent.timer \
+  deploy/abagent-skip-report.service deploy/abagent-skip-report.timer \
+  "root@$HOST:/etc/systemd/system/"
 
 # The serialise wrapper and its lock file. Every ExecStart above now runs
 # through /usr/local/bin/abagent-serialise, so installing a unit without it
@@ -42,7 +44,9 @@ rsync -az -e "ssh -i $KEY -o IdentitiesOnly=yes" \
 # 203/EXEC with nothing to say why.
 rsync -az -e "ssh -i $KEY -o IdentitiesOnly=yes" \
   deploy/abagent-serialise "root@$HOST:/usr/local/bin/abagent-serialise"
-"${SSH[@]}" 'chmod 755 /usr/local/bin/abagent-serialise \
+rsync -az -e "ssh -i $KEY -o IdentitiesOnly=yes" \
+  deploy/abagent-skip-report "root@$HOST:/usr/local/bin/abagent-skip-report"
+"${SSH[@]}" 'chmod 755 /usr/local/bin/abagent-serialise /usr/local/bin/abagent-skip-report \
   && touch /opt/abagent/core.lock /opt/abagent/core2.lock \
   && chown abagent:abagent /opt/abagent/core.lock /opt/abagent/core2.lock \
   && chmod 644 /opt/abagent/core.lock /opt/abagent/core2.lock'

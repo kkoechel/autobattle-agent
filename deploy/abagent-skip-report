@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Daily skip-rate and cycle-outcome report for the abagent fleet, run ON the box.
+
+WHY THIS EXISTS. tools/skip_rate.py answers "did a change reduce skips?" from the
+laptop over ssh, comparing two windows either side of a change. It is the right
+tool for that question and this does not replace it. This runs unattended so the
+answer is on disk whether or not anyone opens a session, and so a unit crossing
+MemoryMax is NOTICED rather than discovered weeks later.
+
+IT COUNTS THE SAME THINGS, DELIBERATELY. The signals are lifted from
+tools/skip_rate.py so the numbers are comparable to the baselines already on
+record (51.8 skips/36h before the 12-02 re-stagger, 4.5/36h after):
+
+    fire  = a systemd ' Starting ' line
+    slot  = 'serialise: slot'      (the wrapper got a lock slot)
+    skip  = 'serialise: skipped'   (no slot was free; the cycle did nothing)
+    wait  = 'serialise: waited Ns'
+
+Rates are per 36h because that is the unit the baselines are in. A raw count
+answers nothing: vane fires 48 times a day and sable 24.
+
+WHAT IT FIXES. skip_rate.py's "runs killed at a wall" is a journal-wide
+`grep -icE` with NO unit filter, so it attributes nothing and counts any unit on
+the box. Here every kill is attributed per unit via `journalctl UNIT=<u>.service`.
+
+  UNIT= IS REQUIRED AND _SYSTEMD_UNIT= IS WRONG for these lines. 'Starting',
+  'Finished', 'Consumed' and the timeout lines are PID 1's own messages, tagged
+  UNIT=. _SYSTEMD_UNIT= returns only the service's own stdout -- it gave 165
+  genuine lines and ZERO boundary lines on 2026-12-05, which reads exactly like
+  a healthy unit and was just the wrong selector.
+
+A kill writes up to three lines ('start operation timed out', "State
+'stop-sigterm' timed out", "Failed with result 'timeout'"), so kills are counted
+from "Failed with result" -- one per kill -- and cross-checked against the
+'start operation timed out' count. A disagreement is printed rather than hidden.
+"""
+from __future__ import annotations
+import datetime, os, re, subprocess, sys
+
+# The 2026-12-04 22:43 change: a 2G swapfile was added AND MemoryHigh was dropped
+# from abagent.service. The other five units lost MemoryHigh at 2026-12-05
+# 00:56:56, but they were never throttling (explore read memory.events high 0 at
+# 78M of a 400M cap), so that second change should move NOTHING here. Measuring
+# from the earlier timestamp is the honest choice; if the rate appears to move at
+# the later one, suspect the measurement.
+CHANGE = os.environ.get('ABAGENT_REPORT_CHANGE', '2026-12-04 22:43:00')
+BASELINE_36H = float(os.environ.get('ABAGENT_REPORT_BASELINE', '51.8'))
+OUTDIR = os.environ.get('ABAGENT_REPORT_DIR', '/var/log/abagent-skip-reports')
+KEEP = int(os.environ.get('ABAGENT_REPORT_KEEP', '90'))
+MEMORY_MAX_MB = 600  # MemoryMax=600M on every abagent unit
+
+UNITS = ['abagent', 'abagent-discover', 'abagent-explore', 'abagent-combo',
+         'abagent-league-refine'] + \
+        ['abagent-bot@' + a for a in ('ember', 'flint', 'pike', 'quill',
+                                      'rook', 'sable', 'vane', 'wren')]
+short = lambda u: u.replace('abagent-bot@', '').replace('abagent-', '') or 'abagent'
+F = '%Y-%m-%d %H:%M:%S'
+
+
+def jr(args):
+    """Read the journal. Returns '' on failure rather than raising, but the
+    caller is told, because a silent empty read is indistinguishable from a
+    quiet fleet -- which is the whole failure mode this file warns about."""
+    p = subprocess.run(['journalctl'] + args + ['--no-pager'],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    return p.stdout
+
+
+def counts(unit, since, until=None):
+    """fires, slots, skips, waits[] over a window, from the wrapper's own lines."""
+    args = ['-u', unit, '--since', since, '-o', 'short-unix']
+    if until:
+        args += ['--until', until]
+    out = jr(args)
+    if out is None:
+        return None
+    fires = slots = skips = 0
+    waits = []
+    for ln in out.splitlines():
+        if not ln or not ln[0].isdigit():
+            continue
+        if ' Starting ' in ln:
+            fires += 1
+        elif 'serialise: slot' in ln:
+            slots += 1
+        elif 'serialise: skipped' in ln:
+            skips += 1
+        elif 'serialise: waited' in ln:
+            try:
+                waits.append(int(ln.split('waited')[1].split('s')[0]))
+            except (IndexError, ValueError):
+                pass
+    return fires, slots, skips, waits
+
+
+FAILRES = re.compile(r"Failed with result '([a-z-]+)'")
+
+
+def kills(unit, since):
+    """Wall kills, ATTRIBUTED to this unit, separated from other failures.
+
+    A wall kill is specifically result 'timeout' -- the unit ran past
+    TimeoutStartSec and was SIGTERMed. Counting every "Failed with result" as a
+    wall kill is wrong, and was caught on the first run: pike had exited 143
+    (SIGTERM, i.e. 128+15) which systemd records as result 'exit-code', and the
+    report called it a wall kill. Both are lost cycles and both are worth
+    seeing, but they have different causes and different fixes, so they are
+    counted apart.
+
+    Returns (timeouts, crosscheck, {other_result: count}).
+    """
+    out = jr(['UNIT=%s.service' % unit, '--since', since, '-o', 'short-iso'])
+    if out is None:
+        return None
+    timeouts = 0
+    other = {}
+    for l in out.splitlines():
+        m = FAILRES.search(l)
+        if not m:
+            continue
+        if m.group(1) == 'timeout':
+            timeouts += 1
+        else:
+            other[m.group(1)] = other.get(m.group(1), 0) + 1
+    # 'start operation timed out' is systemd's own first line of a wall kill, so
+    # it should track the 'timeout' results one for one. If it does not, the
+    # report says so rather than quietly picking one.
+    return (timeouts,
+            sum(1 for l in out.splitlines() if "start operation timed out" in l),
+            other)
+
+
+PEAK = re.compile(r'Consumed .*?([0-9.]+)([KMG])(?:iB)? memory peak')
+
+
+def peaks(unit, since):
+    """Memory peaks systemd recorded at exit, in MB. This is the only watch on
+    the OOM path: as of 2026-12-05 nothing had ever crossed MemoryMax=600M, so
+    'it is OOM-killed promptly and frees the slot' was read from the cgroup docs
+    and never observed. If a peak here approaches 600, that changed."""
+    out = jr(['UNIT=%s.service' % unit, '--since', since, '-o', 'short-iso'])
+    if out is None:
+        return None
+    mb = []
+    for ln in out.splitlines():
+        m = PEAK.search(ln)
+        if m:
+            v = float(m.group(1))
+            mb.append(v * {'K': 1 / 1024.0, 'M': 1.0, 'G': 1024.0}[m.group(2)])
+    return mb
+
+
+def hours(a, b):
+    return (b - a).total_seconds() / 3600.0
+
+
+def window(title, since_dt, now, note=''):
+    h = hours(since_dt, now)
+    L = []
+    L.append('')
+    L.append('=' * 78)
+    L.append('%s' % title)
+    L.append('%s -> %s  (%.1fh)%s'
+             % (since_dt.strftime(F), now.strftime(F), h, '  ' + note if note else ''))
+    if h < 24:
+        L.append('CAUTION: under 24h. A rate off a short window is flattered -- the')
+        L.append('1.9 skips/36h first quoted on 12-03 came off 18.7h and was really 4.5.')
+    L.append('=' * 78)
+    since = since_dt.strftime(F)
+
+    L.append('%-14s %6s %6s %6s %10s   %s' %
+             ('unit', 'fires', 'slots', 'skips', 'skips/36h', 'waits'))
+    tot_sk = tot_fire = 0
+    broken, allw = [], []
+    rows = []
+    for u in UNITS:
+        c = counts(u, since)
+        if c is None:
+            broken.append(u)
+            continue
+        fires, slots, skips, waits = c
+        tot_sk += skips
+        tot_fire += fires
+        allw += waits
+        rows.append((short(u), fires, slots, skips,
+                     skips * 36 / h if h else 0,
+                     ('%dx max %ds' % (len(waits), max(waits))) if waits else '-'))
+    for r in sorted(rows, key=lambda r: -r[4]):
+        L.append('%-14s %6d %6d %6d %10.1f   %s' % r)
+    L.append('%-14s %6d %6s %6d %10.1f' %
+             ('TOTAL', tot_fire, '', tot_sk, tot_sk * 36 / h if h else 0))
+    rate = tot_sk * 36 / h if h else 0
+    L.append('')
+    L.append('baseline before the 12-02 re-stagger: %.1f skips/36h' % BASELINE_36H)
+    L.append('this window                         : %.1f skips/36h  (%.0f%% of it)'
+             % (rate, 100 * rate / BASELINE_36H if BASELINE_36H else 0))
+    if allw:
+        s = sorted(allw)
+        L.append('waits used: %d, median %ds, max %ds' % (len(s), s[len(s) // 2], s[-1]))
+    else:
+        L.append('no waits recorded -- either nothing collided, or the wait is not live')
+
+    L.append('')
+    L.append("wall kills (result 'timeout'), ATTRIBUTED per unit "
+             '(0 everywhere is the expected result):')
+    tot_k = 0
+    any_k = False
+    others = {}
+    for u in UNITS:
+        k = kills(u, since)
+        if k is None:
+            broken.append(u)
+            continue
+        auth, cross, other = k
+        tot_k += auth
+        for res, n in other.items():
+            others.setdefault(res, []).append((short(u), n))
+        if auth or cross:
+            any_k = True
+            flag = ('' if auth == cross else
+                    '   <-- CROSS-CHECK DISAGREES (%d results vs %d "start operation '
+                    'timed out"), read the journal' % (auth, cross))
+            L.append('  %-14s %d%s' % (short(u), auth, flag))
+    if not any_k:
+        L.append('  none')
+    L.append('  TOTAL %d' % tot_k)
+
+    if others:
+        L.append('')
+        L.append('other failures -- ALSO lost cycles, but not wall kills:')
+        for res in sorted(others):
+            for u, n in sorted(others[res]):
+                L.append("  %-14s %d x result '%s'%s"
+                         % (u, n, res,
+                            '  (status 143 = SIGTERM, 128+15)' if res == 'exit-code' else ''))
+
+    L.append('')
+    L.append('memory peaks systemd recorded at exit (MemoryMax=%dM):' % MEMORY_MAX_MB)
+    worst = 0.0
+    for u in UNITS:
+        mb = peaks(u, since)
+        if not mb:
+            continue
+        worst = max(worst, max(mb))
+        L.append('  %-14s n=%-3d max %.1fM%s' %
+                 (short(u), len(mb), max(mb),
+                  '   <-- OVER MemoryMax' if max(mb) >= MEMORY_MAX_MB else ''))
+    if worst == 0:
+        L.append('  none recorded in this window')
+    else:
+        L.append('  worst %.1fM = %.0f%% of MemoryMax' % (worst, 100 * worst / MEMORY_MAX_MB))
+        if worst < MEMORY_MAX_MB:
+            L.append('  the OOM path is still UNOBSERVED -- nothing has crossed 600M yet')
+
+    if broken:
+        L.append('')
+        L.append('JOURNAL READ FAILED for: %s' % ', '.join(sorted(set(broken))))
+        L.append('Those units contribute 0 to every figure above, which is NOT the same')
+        L.append('as them being quiet. Do not read this report as clean until this is empty.')
+    return L, rate, tot_sk, tot_k, worst
+
+
+def main():
+    now = (datetime.datetime.now(datetime.timezone.utc)
+           .replace(tzinfo=None, microsecond=0))
+    change = datetime.datetime.strptime(CHANGE, F)
+
+    out = []
+    out.append('abagent fleet skip-rate report')
+    out.append('generated %s UTC on %s' % (now.strftime(F), os.uname()[1]))
+    out.append('')
+    out.append('A skip is a cycle that found no free serialise slot and did nothing.')
+    out.append('A wall kill is a cycle SIGTERMed at TimeoutStartSec, which banks nothing')
+    out.append('and holds its slot for the whole wall -- far more costly than a skip.')
+
+    rolling, r_rate, r_sk, r_k, r_worst = window(
+        'ROLLING LAST 36 HOURS', now - datetime.timedelta(hours=36), now,
+        '(the comparable unit: baselines are per-36h)')
+    out += rolling
+
+    since_change, c_rate, c_sk, c_k, c_worst = window(
+        'SINCE THE 2026-12-04 22:43 CHANGE (swap added, MemoryHigh dropped)',
+        change, now,
+        '(cumulative; a longer window here is a BETTER one)')
+    out += since_change
+
+    text = '\n'.join(out) + '\n'
+
+    try:
+        os.makedirs(OUTDIR, exist_ok=True)
+        path = os.path.join(OUTDIR, now.strftime('%Y-%m-%d_%H%MZ') + '.txt')
+        with open(path, 'w') as fh:
+            fh.write(text)
+        latest = os.path.join(OUTDIR, 'latest.txt')
+        tmp = latest + '.tmp'
+        if os.path.islink(tmp) or os.path.exists(tmp):
+            os.unlink(tmp)
+        os.symlink(os.path.basename(path), tmp)
+        os.replace(tmp, latest)
+
+        tsv = os.path.join(OUTDIR, 'summary.tsv')
+        new = not os.path.exists(tsv)
+        with open(tsv, 'a') as fh:
+            if new:
+                fh.write('generated_utc\tskips_36h\tskips_36h_rate\twall_kills_36h\t'
+                         'peak_mb_36h\tskips_since_change\twall_kills_since_change\n')
+            fh.write('%s\t%d\t%.1f\t%d\t%.1f\t%d\t%d\n'
+                     % (now.strftime(F), r_sk, r_rate, r_k, r_worst, c_sk, c_k))
+
+        files = sorted(f for f in os.listdir(OUTDIR) if f.endswith('.txt') and f != 'latest.txt')
+        for f in files[:-KEEP] if len(files) > KEEP else []:
+            os.unlink(os.path.join(OUTDIR, f))
+    except OSError as e:
+        sys.stderr.write('could not write the report to %s: %s\n' % (OUTDIR, e))
+        sys.stdout.write(text)
+        return 1
+
+    # Journal-visible one-liner, so `journalctl -u abagent-skip-report` is enough
+    # for a glance without opening the file.
+    print('36h: %d skips (%.1f/36h, %.0f%% of the %.1f baseline), %d wall kills, '
+          'peak %.1fM of %dM | since 12-04 22:43: %d skips, %d wall kills | %s'
+          % (r_sk, r_rate, 100 * r_rate / BASELINE_36H if BASELINE_36H else 0,
+             BASELINE_36H, r_k, r_worst, MEMORY_MAX_MB, c_sk, c_k, path))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
