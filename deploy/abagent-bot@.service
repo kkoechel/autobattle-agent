@@ -38,7 +38,14 @@ Nice=18
 CPUWeight=8
 IOWeight=8
 
-MemoryHigh=400M
+# No MemoryHigh here on purpose (dropped 2026-12-05, Ryan's call). A soft
+# limit makes the kernel throttle the cgroup in mem_cgroup_handle_over_high
+# until it can reclaim; this work is nearly all anonymous memory, so that
+# wait can run long or, with no swap at all, never end -- the run stalls to
+# its wall instead of failing, holding a serialise slot the whole time.
+# abagent.service has the measured case (113,000+ throttles, oom_kill 0).
+# MemoryMax still bounds it: over 600M it is OOM-killed promptly, which
+# frees the slot. The validator itself peaks around 17MB; this is the Python.
 MemoryMax=600M
 
 NoNewPrivileges=yes

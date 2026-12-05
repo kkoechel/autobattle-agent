@@ -89,10 +89,17 @@ Nice=10
 CPUWeight=20
 IOWeight=20
 
-# No swap on this droplet, so an unbounded process is an OOM. The validator
-# peaks around 17MB; the cap is for the Python side holding the catalog and
-# the nine-deck field.
-MemoryHigh=400M
+# The droplet HAS 2G of swap since 2026-12-04, so the old note here ("no
+# swap, so an unbounded process is an OOM") no longer holds.
+# No MemoryHigh here on purpose (dropped 2026-12-05, Ryan's call). A soft
+# limit makes the kernel throttle the cgroup in mem_cgroup_handle_over_high
+# until it can reclaim; this work is nearly all anonymous memory, so that
+# wait can run long or, with no swap at all, never end -- the run stalls to
+# its wall instead of failing, holding a serialise slot the whole time.
+# abagent.service has the measured case (113,000+ throttles, oom_kill 0).
+# MemoryMax still bounds it: over 600M it is OOM-killed promptly. The
+# validator peaks around 17MB; the cap is for the Python side holding the
+# catalog and the nine-deck field.
 MemoryMax=600M
 
 NoNewPrivileges=yes

@@ -131,9 +131,11 @@ IOWeight=20
 # PROVEN ON THE LIVE HANG: the deadlocked run of 22:06 was in state D at
 # 22:35 with 12.07s of CPU and no log line since 22:18. Swap was added at
 # 22:43; by 22:45 it was state R, 26.74s of CPU, 41MB swapped, and logging
-# again. The other abagent units keep MemoryHigh -- with swap their
-# throttling degrades instead of deadlocking, and none has been measured
-# over it.
+# again, and it finished 10 minutes inside its wall at 435.8M peak -- 36M
+# over the soft limit that had been stalling it. The other five abagent
+# units lost MemoryHigh too on 2026-12-05 (Ryan's call), for the same
+# reason: none had been measured over 400M, so the cap could only ever
+# fire as this failure mode rather than as a useful brake.
 MemoryMax=600M
 
 # Only needs its own tree and the network.
