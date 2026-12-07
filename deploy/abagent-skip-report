@@ -33,6 +33,23 @@ A kill writes up to three lines ('start operation timed out', "State
 'stop-sigterm' timed out", "Failed with result 'timeout'"), so kills are counted
 from "Failed with result" -- one per kill -- and cross-checked against the
 'start operation timed out' count. A disagreement is printed rather than hidden.
+
+2026-12-07, TWO THINGS THIS GOT WRONG AND NOW DOES NOT.
+
+1. systemd's memory peak is a ~0.5% SAMPLE, not a measurement. It was the only
+   watch on the OOM path, and it is nearly always absent: 597 "Consumed" lines
+   in 36h carried 13 memory-peak clauses in SEVEN DAYS. CPU time is not the
+   discriminator (a 5min 9s run logged none; an 11.9s run logged one). So
+   "none recorded in this window" read as an all-clear and meant NOTHING WAS
+   SAMPLED. abagent-memwatch now polls memory.peak out of the live cgroups and
+   this reads its record; systemd's own lines are kept only as a cross-check.
+
+2. It knew about the serialised fleet and nothing else. abagent-health failed
+   EIGHT times in a row on 2026-12-02 -- "3 problem(s)", a var-rook slot that
+   had not moved in 3.0h -- and no report said a word, because health does not
+   run through abagent-serialise and so was not in UNITS. Units with no lock
+   slot are now in WATCH_UNITS: watched for failures and memory, kept out of
+   the skip table so its denominator and the 51.8 baseline stay per-slot.
 """
 from __future__ import annotations
 import datetime, os, re, subprocess, sys
@@ -46,6 +63,7 @@ import datetime, os, re, subprocess, sys
 CHANGE = os.environ.get('ABAGENT_REPORT_CHANGE', '2026-12-04 22:43:00')
 BASELINE_36H = float(os.environ.get('ABAGENT_REPORT_BASELINE', '51.8'))
 OUTDIR = os.environ.get('ABAGENT_REPORT_DIR', '/var/log/abagent-skip-reports')
+MEMWATCH = os.environ.get('ABAGENT_MEMWATCH_DIR', '/var/lib/abagent-memwatch')
 KEEP = int(os.environ.get('ABAGENT_REPORT_KEEP', '90'))
 MEMORY_MAX_MB = 600  # MemoryMax=600M on every abagent unit
 
@@ -53,6 +71,13 @@ UNITS = ['abagent', 'abagent-discover', 'abagent-explore', 'abagent-combo',
          'abagent-league-refine'] + \
         ['abagent-bot@' + a for a in ('ember', 'flint', 'pike', 'quill',
                                       'rook', 'sable', 'vane', 'wren')]
+# Units that do NOT go through abagent-serialise. They hold no lock slot, so
+# they cannot skip and must stay out of the skip table -- its denominator and
+# the 51.8 baseline are both per-slot, and a unit showing fires with slots=0
+# would read as every cycle lost. They are still watched for failures and for
+# memory, which is the gap that hid eight abagent-health failures on 12-02.
+WATCH_UNITS = ['abagent-health', 'abagent-enginewatch']
+ALL_UNITS = UNITS + WATCH_UNITS
 short = lambda u: u.replace('abagent-bot@', '').replace('abagent-', '') or 'abagent'
 F = '%Y-%m-%d %H:%M:%S'
 
@@ -152,6 +177,66 @@ def peaks(unit, since):
     return mb
 
 
+def sampled_peaks(since_dt, now):
+    """Per-run peaks from abagent-memwatch, which samples memory.peak out of the
+    live cgroups. Unlike systemd's exit line this covers every run longer than
+    the sampler's interval, and it still has a number for a run that was
+    SIGKILLed -- which is the whole OOM case.
+
+    Returns (None, note) if the record cannot be read, so a missing sampler is
+    reported rather than counted as a quiet fleet.
+    """
+    path = os.path.join(MEMWATCH, 'peaks.tsv')
+    if not os.path.exists(path):
+        return None, 'no record at %s -- is abagent-memwatch running?' % path
+    by_unit = {}
+    partial = 0
+    try:
+        with open(path) as fh:
+            for ln in fh:
+                if ln.startswith(('ended_utc', '#')) or not ln.strip():
+                    continue
+                f = ln.rstrip('\n').split('\t')
+                if len(f) < 5:
+                    continue
+                try:
+                    when = datetime.datetime.strptime(f[0], F)
+                    mb = float(f[3])
+                except ValueError:
+                    continue
+                if not (since_dt <= when <= now):
+                    continue
+                if len(f) > 5 and f[5].startswith('partial'):
+                    partial += 1
+                by_unit.setdefault(f[1].replace('.service', ''), []).append(mb)
+    except OSError as e:
+        return None, 'could not read %s: %s' % (path, e)
+    return by_unit, ('%d partial row(s) in window' % partial) if partial else ''
+
+
+def health_notes(since):
+    """abagent-health's own verdict -- the point of that unit, and invisible to
+    this report until 2026-12-07.
+
+    _SYSTEMD_UNIT= IS REQUIRED HERE, the exact inverse of the kill counting
+    above. 'N problem(s)' and the 'FAIL' lines are the service's own stdout;
+    PID 1 only ever writes 'Failed with result'. A UNIT= query on 12-02's
+    failures returned the bare 'status=1/FAILURE' and not one word about which
+    agent had stalled.
+    """
+    out = jr(['_SYSTEMD_UNIT=abagent-health.service', '--since', since,
+              '-o', 'short-iso'])
+    if out is None:
+        return None, None
+    verdicts, fails = [], []
+    for ln in out.splitlines():
+        if re.search(r'\d+ problem\(s\)', ln):
+            verdicts.append(ln)
+        elif ' FAIL ' in ln or ln.rstrip().endswith('FAIL'):
+            fails.append(ln)
+    return verdicts, fails
+
+
 def hours(a, b):
     return (b - a).total_seconds() / 3600.0
 
@@ -208,7 +293,7 @@ def window(title, since_dt, now, note=''):
     tot_k = 0
     any_k = False
     others = {}
-    for u in UNITS:
+    for u in ALL_UNITS:
         k = kills(u, since)
         if k is None:
             broken.append(u)
@@ -236,30 +321,74 @@ def window(title, since_dt, now, note=''):
                          % (u, n, res,
                             '  (status 143 = SIGTERM, 128+15)' if res == 'exit-code' else ''))
 
+    # --- memory, sampled: the primary figure -------------------------------
     L.append('')
-    L.append('memory peaks systemd recorded at exit (MemoryMax=%dM):' % MEMORY_MAX_MB)
+    L.append('MEMORY PEAKS, sampled per run by abagent-memwatch (MemoryMax=%dM):'
+             % MEMORY_MAX_MB)
+    worst_s = 0.0
+    sampled, note = sampled_peaks(since_dt, now)
+    n_sampled = 0
+    if sampled is None:
+        L.append('  SAMPLER UNREADABLE: %s' % note)
+        L.append('  Treat the systemd figures below as the only ones, and note')
+        L.append('  that they are a ~0.5% sample. This is not an all-clear.')
+    elif not sampled:
+        L.append('  no runs sampled in this window')
+    else:
+        for u in sorted(sampled, key=lambda u: -max(sampled[u])):
+            mb = sampled[u]
+            if u in UNITS:          # see the coverage note below
+                n_sampled += len(mb)
+            worst_s = max(worst_s, max(mb))
+            L.append('  %-14s n=%-3d max %.1fM  median %.1fM%s' %
+                     (short(u), len(mb), max(mb), sorted(mb)[len(mb) // 2],
+                      '   <-- OVER MemoryMax' if max(mb) >= MEMORY_MAX_MB else ''))
+        L.append('  worst %.1fM = %.0f%% of MemoryMax'
+                 % (worst_s, 100 * worst_s / MEMORY_MAX_MB))
+        if worst_s < MEMORY_MAX_MB:
+            L.append('  the OOM path is still UNOBSERVED -- nothing has crossed %dM yet'
+                     % MEMORY_MAX_MB)
+        if note:
+            L.append('  %s' % note)
+        # Coverage, so a thin sample cannot pass for a quiet fleet. A run
+        # shorter than the sampler's interval is missed by design.
+        if tot_fire:
+            # Both sides of this ratio are SERIALISED units only. tot_fire comes
+            # from the skip table, which excludes WATCH_UNITS, so counting their
+            # sampled runs in the numerator would push coverage over 100%.
+            L.append('  sampled %d of %d serialised fires (%.0f%%); runs shorter than'
+                     % (n_sampled, tot_fire, 100.0 * n_sampled / tot_fire))
+            L.append('  the sampler interval fall between polls, missed by design')
+
+    # --- memory, systemd's own line: kept only as a cross-check ------------
+    L.append('')
+    L.append("cross-check -- peaks systemd itself logged at exit. This is a ~0.5%")
+    L.append('sample (13 clauses in 7 days against ~2,800 runs, measured 12-07),')
+    L.append('so "none" here means NOT SAMPLED and is never an all-clear:')
     worst = 0.0
-    for u in UNITS:
+    found = False
+    for u in ALL_UNITS:
         mb = peaks(u, since)
         if not mb:
             continue
+        found = True
         worst = max(worst, max(mb))
         L.append('  %-14s n=%-3d max %.1fM%s' %
                  (short(u), len(mb), max(mb),
                   '   <-- OVER MemoryMax' if max(mb) >= MEMORY_MAX_MB else ''))
-    if worst == 0:
-        L.append('  none recorded in this window')
-    else:
-        L.append('  worst %.1fM = %.0f%% of MemoryMax' % (worst, 100 * worst / MEMORY_MAX_MB))
-        if worst < MEMORY_MAX_MB:
-            L.append('  the OOM path is still UNOBSERVED -- nothing has crossed 600M yet')
+    if not found:
+        L.append('  none logged by systemd in this window (expected; see above)')
+    if found and worst_s and worst > worst_s:
+        L.append('  NOTE: systemd logged %.1fM, HIGHER than the sampler saw (%.1fM).'
+                 % (worst, worst_s))
+        L.append('  The sampler missed that run. Trust the larger number.')
 
     if broken:
         L.append('')
         L.append('JOURNAL READ FAILED for: %s' % ', '.join(sorted(set(broken))))
         L.append('Those units contribute 0 to every figure above, which is NOT the same')
         L.append('as them being quiet. Do not read this report as clean until this is empty.')
-    return L, rate, tot_sk, tot_k, worst
+    return L, rate, tot_sk, tot_k, worst, worst_s
 
 
 def main():
@@ -275,16 +404,45 @@ def main():
     out.append('A wall kill is a cycle SIGTERMed at TimeoutStartSec, which banks nothing')
     out.append('and holds its slot for the whole wall -- far more costly than a skip.')
 
-    rolling, r_rate, r_sk, r_k, r_worst = window(
+    rolling, r_rate, r_sk, r_k, r_worst, r_worst_s = window(
         'ROLLING LAST 36 HOURS', now - datetime.timedelta(hours=36), now,
         '(the comparable unit: baselines are per-36h)')
     out += rolling
 
-    since_change, c_rate, c_sk, c_k, c_worst = window(
+    since_change, c_rate, c_sk, c_k, c_worst, c_worst_s = window(
         'SINCE THE 2026-12-04 22:43 CHANGE (swap added, MemoryHigh dropped)',
         change, now,
         '(cumulative; a longer window here is a BETTER one)')
     out += since_change
+
+    # --- abagent-health's own verdict, last 36h ---------------------------
+    since36 = (now - datetime.timedelta(hours=36)).strftime(F)
+    verdicts, fails = health_notes(since36)
+    out.append('')
+    out.append('=' * 78)
+    out.append('abagent-health VERDICTS, last 36h')
+    out.append('=' * 78)
+    if verdicts is None:
+        out.append('JOURNAL READ FAILED -- not the same as health being quiet.')
+    elif not verdicts:
+        out.append('health logged no verdict at all in 36h. It fires every 30min,')
+        out.append('so ~72 were due: suspect the timer or the unit, not a quiet fleet.')
+    else:
+        bad = [v for v in verdicts if not re.search(r'\b0 problem\(s\)', v)]
+        out.append('%d run(s) reported, %d with problems.' % (len(verdicts), len(bad)))
+        out.append('latest: %s' % verdicts[-1].split(': ', 1)[-1])
+        if bad:
+            out.append('')
+            out.append('runs reporting problems (most recent last):')
+            for v in bad[-5:]:
+                out.append('  %s' % v)
+            if fails:
+                out.append('')
+                out.append('the FAIL lines behind them (most recent last):')
+                for f in fails[-8:]:
+                    out.append('  %s' % f.split(': ', 1)[-1])
+        else:
+            out.append('every run clean.')
 
     text = '\n'.join(out) + '\n'
 
@@ -301,13 +459,30 @@ def main():
         os.replace(tmp, latest)
 
         tsv = os.path.join(OUTDIR, 'summary.tsv')
-        new = not os.path.exists(tsv)
+        head = ('generated_utc\tskips_36h\tskips_36h_rate\twall_kills_36h\t'
+                'peak_mb_36h\tsampled_peak_mb_36h\tskips_since_change\t'
+                'wall_kills_since_change\n')
+        first = ''
+        if os.path.exists(tsv):
+            try:
+                with open(tsv) as fh:
+                    first = fh.readline()
+            except OSError:
+                first = ''
         with open(tsv, 'a') as fh:
-            if new:
-                fh.write('generated_utc\tskips_36h\tskips_36h_rate\twall_kills_36h\t'
-                         'peak_mb_36h\tskips_since_change\twall_kills_since_change\n')
-            fh.write('%s\t%d\t%.1f\t%d\t%.1f\t%d\t%d\n'
-                     % (now.strftime(F), r_sk, r_rate, r_k, r_worst, c_sk, c_k))
+            if not first:
+                fh.write(head)
+            elif first != head:
+                # sampled_peak_mb_36h was added 2026-12-07. The old rows are
+                # kept and the change is marked in place, so a 7-field row is
+                # never silently read under an 8-field header.
+                fh.write('# schema change %s: sampled_peak_mb_36h added after\n'
+                         % now.strftime(F))
+                fh.write('# peak_mb_36h was found to be a ~0.5% sample\n')
+                fh.write(head)
+            fh.write('%s\t%d\t%.1f\t%d\t%.1f\t%.1f\t%d\t%d\n'
+                     % (now.strftime(F), r_sk, r_rate, r_k, r_worst, r_worst_s,
+                        c_sk, c_k))
 
         files = sorted(f for f in os.listdir(OUTDIR) if f.endswith('.txt') and f != 'latest.txt')
         for f in files[:-KEEP] if len(files) > KEEP else []:
@@ -320,9 +495,9 @@ def main():
     # Journal-visible one-liner, so `journalctl -u abagent-skip-report` is enough
     # for a glance without opening the file.
     print('36h: %d skips (%.1f/36h, %.0f%% of the %.1f baseline), %d wall kills, '
-          'peak %.1fM of %dM | since 12-04 22:43: %d skips, %d wall kills | %s'
+          'sampled peak %.1fM of %dM | since 12-04 22:43: %d skips, %d wall kills | %s'
           % (r_sk, r_rate, 100 * r_rate / BASELINE_36H if BASELINE_36H else 0,
-             BASELINE_36H, r_k, r_worst, MEMORY_MAX_MB, c_sk, c_k, path))
+             BASELINE_36H, r_k, r_worst_s or r_worst, MEMORY_MAX_MB, c_sk, c_k, path))
     return 0
 
 

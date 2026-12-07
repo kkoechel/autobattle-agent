@@ -36,6 +36,7 @@ rsync -az --delete -e "ssh -i $KEY -o IdentitiesOnly=yes" \
 rsync -az -e "ssh -i $KEY -o IdentitiesOnly=yes" \
   deploy/abagent.service deploy/abagent.timer \
   deploy/abagent-skip-report.service deploy/abagent-skip-report.timer \
+  deploy/abagent-memwatch.service \
   "root@$HOST:/etc/systemd/system/"
 
 # The serialise wrapper and its lock file. Every ExecStart above now runs
@@ -46,7 +47,10 @@ rsync -az -e "ssh -i $KEY -o IdentitiesOnly=yes" \
   deploy/abagent-serialise "root@$HOST:/usr/local/bin/abagent-serialise"
 rsync -az -e "ssh -i $KEY -o IdentitiesOnly=yes" \
   deploy/abagent-skip-report "root@$HOST:/usr/local/bin/abagent-skip-report"
+rsync -az -e "ssh -i $KEY -o IdentitiesOnly=yes" \
+  deploy/abagent-memwatch "root@$HOST:/usr/local/bin/abagent-memwatch"
 "${SSH[@]}" 'chmod 755 /usr/local/bin/abagent-serialise /usr/local/bin/abagent-skip-report \
+  /usr/local/bin/abagent-memwatch \
   && touch /opt/abagent/core.lock /opt/abagent/core2.lock \
   && chown abagent:abagent /opt/abagent/core.lock /opt/abagent/core2.lock \
   && chmod 644 /opt/abagent/core.lock /opt/abagent/core2.lock'
@@ -70,6 +74,14 @@ REMOTE
 
 echo "==> reloading units (timer NOT enabled)"
 "${SSH[@]}" 'systemctl daemon-reload'
+
+# abagent-memwatch is the one long-running unit here, so a daemon-reload alone
+# leaves the OLD binary running with the new file on disk -- the exact shape of
+# the 12-02 engine-release stall, where a self-update picked up the previous
+# validator and nothing said so. try-restart touches it only if it is already
+# running, so a box where it was never enabled is left alone.
+"${SSH[@]}" 'systemctl try-restart abagent-memwatch.service \
+  && systemctl is-active abagent-memwatch.service || true'
 
 # Deliberately does not start the timer. Enabling it means the agent begins
 # editing and registering a real deck into real cohorts against real players,

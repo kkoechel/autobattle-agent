@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""abagent-memwatch -- record the real memory peak of every abagent cycle.
+
+WHY THIS EXISTS. systemd 255 puts a unit's memory peak in the "Consumed ..."
+line it logs at exit, and abagent-skip-report reads those lines. On 2026-12-07
+that was measured against the journal and it is close to useless as a watch:
+597 "Consumed" lines in 36h, and only 13 memory-peak clauses in SEVEN DAYS,
+the most recent of them 62h earlier. CPU time is not the discriminator -- a
+5min 9s run logged no peak and an 11.9s run logged one -- so a report saying
+"none recorded in this window" means NOTHING WAS SAMPLED, not that nothing
+used memory. The section read like an all-clear and was a blank.
+
+That mattered because it was the only watch on the OOM path. MemoryMax=600M
+has never been crossed (worst ever: abagent at 435.8M, 73%), so "over 600M it
+is OOM-killed promptly, which frees the slot" is still read from the cgroup
+docs rather than observed.
+
+WHY POLLING, AND NOT A HOOK IN abagent-serialise. The wrapper already wraps
+every serialised ExecStart and could read memory.peak just before it exits.
+That is cheaper and it is blind in exactly the case this exists for: an OOM
+kill SIGKILLs the whole cgroup, so no epilogue in the wrapper ever runs. A
+poller holds a value sampled DURING the run, so it still has a number for a
+cycle that was killed outright. It also covers the units that never go through
+the wrapper at all -- health, enginewatch and tourney@*.
+
+HOW. Every INTERVAL seconds, WALK the abagent cgroups under system.slice and
+read memory.peak, a kernel-maintained high-water mark for the cgroup's whole
+life.
+
+  IT MUST RECURSE, AND A FLAT GLOB LOOKED LIKE IT WORKED. systemd puts a
+  template instance whose prefix contains a '-' into an IMPLICIT slice named
+  after that prefix. abagent-bot@ember.service reports
+  Slice=system-abagent\x2dbot.slice and its cgroup is at
+    system.slice/system-abagent\x2dbot.slice/abagent-bot@ember.service
+  not directly under system.slice. The first version of this file globbed
+  system.slice/abagent*.service, which matched abagent.service, explore,
+  discover, combo, league-refine, health and enginewatch -- and silently missed
+  all 8 bot@ instances and all 9 tourney@ instances, 17 of 25 units. It ran for
+  six minutes over a finished ember cycle and wrote nothing, and the --once
+  check PASSED the whole time because it happened to catch abagent.service.
+  Caught 2026-12-07 by asking systemd where a bot unit's cgroup actually is
+  (systemctl show -p Slice) instead of trusting the glob. One read at any point in a run is therefore a true lower bound on the
+run's peak, and a read late in a run is a tight one.
+
+A run is identified by the cgroup directory's INODE, never by its name or by
+its peak value. cgroup2 gives each cgroup instance a fresh inode, so a cycle
+that ends and restarts between two polls is seen as two runs even though the
+unit name never changed and the peak only went up. Keying on the name would
+silently merge them and report one run with the larger peak.
+
+WHAT IT CANNOT SEE. A run shorter than INTERVAL can fall entirely between two
+polls and is never recorded at all. That is accepted rather than fixed: short
+runs are small runs, and the thing worth catching is a cycle climbing toward
+600M, which here takes minutes. The report prints how many runs systemd
+counted beside how many this sampled, so the blind spot stays visible instead
+of being assumed away.
+
+An end time is accurate only to within INTERVAL -- it is the poll that first
+found the cgroup gone, not the moment it went.
+"""
+from __future__ import annotations
+import fnmatch
+import os
+import signal
+import sys
+import time
+from datetime import datetime, timezone
+
+CGROOT = os.environ.get('ABAGENT_MEMWATCH_CGROOT', '/sys/fs/cgroup/system.slice')
+PATTERN = os.environ.get('ABAGENT_MEMWATCH_GLOB', 'abagent*.service')
+# Depth is bounded rather than unlimited: the nesting that matters is exactly
+# one implicit slice deep, and an unbounded walk of cgroupfs every INTERVAL
+# seconds on a 1-vCPU box is not worth it for nesting nobody has.
+MAXDEPTH = int(os.environ.get('ABAGENT_MEMWATCH_MAXDEPTH', '4'))
+OUTDIR = os.environ.get('ABAGENT_MEMWATCH_DIR', '/var/lib/abagent-memwatch')
+INTERVAL = float(os.environ.get('ABAGENT_MEMWATCH_INTERVAL', '5'))
+MAXROWS = int(os.environ.get('ABAGENT_MEMWATCH_MAXROWS', '60000'))
+TRIMTO = int(os.environ.get('ABAGENT_MEMWATCH_TRIMTO', '40000'))
+
+# Itself, and nothing else, is excluded: it never exits, so it would sit in the
+# in-flight table for ever and only ever be written out as a partial row.
+SELF_UNIT = 'abagent-memwatch.service'
+
+HEADER = 'ended_utc\tunit\tpeak_bytes\tpeak_mb\tsamples\tnote\n'
+F = '%Y-%m-%d %H:%M:%S'
+
+_stop = False
+
+
+def _sigterm(signum, frame):
+    global _stop
+    _stop = True
+
+
+def now_s():
+    return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0).strftime(F)
+
+
+def discover(root=None, depth=0):
+    """Every abagent cgroup at or under root, descending into nested slices.
+
+    See the module docstring: bot@ and tourney@ instances live in an implicit
+    system-abagent\x2d*.slice, so a flat match on root misses 17 of 25 units.
+    """
+    if root is None:
+        root = CGROOT
+    found = []
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return found          # the cgroup went away mid-walk: normal
+    for e in entries:
+        try:
+            if not e.is_dir():
+                continue
+        except OSError:
+            continue
+        if fnmatch.fnmatch(e.name, PATTERN):
+            found.append(e.path)
+        elif e.name.endswith('.slice') and depth < MAXDEPTH:
+            found.extend(discover(e.path, depth + 1))
+    return found
+
+
+def sweep():
+    """One pass. Returns {(unit, inode): peak_bytes} for every live cgroup.
+
+    A cgroup that vanishes between the walk and the read is not an error: it is
+    a cycle that just finished, which is the common case on a fleet of oneshots.
+    """
+    live = {}
+    for path in discover():
+        unit = os.path.basename(path)
+        if unit == SELF_UNIT:
+            continue
+        try:
+            ino = os.stat(path).st_ino
+            with open(os.path.join(path, 'memory.peak')) as fh:
+                peak = int(fh.read().strip())
+        except (OSError, ValueError):
+            continue
+        live[(unit, ino)] = peak
+    return live
+
+
+def rows_append(path, rows):
+    if not rows:
+        return
+    new = not os.path.exists(path)
+    with open(path, 'a') as fh:
+        if new:
+            fh.write(HEADER)
+        for r in rows:
+            fh.write(r)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def trim(path):
+    """Keep the file bounded without ever leaving it absent or headerless."""
+    try:
+        with open(path) as fh:
+            lines = fh.readlines()
+    except OSError:
+        return
+    if len(lines) <= MAXROWS:
+        return
+    head = lines[0] if lines and lines[0].startswith('ended_utc') else HEADER
+    keep = [l for l in lines[1:] if l.strip()][-TRIMTO:]
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as fh:
+        fh.write(head)
+        fh.writelines(keep)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def fmt(unit, peak, samples, note=''):
+    return '%s\t%s\t%d\t%.1f\t%d\t%s\n' % (
+        now_s(), unit, peak, peak / 1048576.0, samples, note)
+
+
+def once():
+    """One sweep, printed, writing nothing. For checking the read path on a box
+    without starting a daemon or touching the record.
+
+    It prints the SLICES it walked and the full PATH of every hit, not just the
+    unit name. The flat-glob bug was invisible in a bare list of names: the
+    output looked healthy because the units it did find were real.
+    """
+    slices = []
+
+    def walk(root, depth=0):
+        try:
+            entries = list(os.scandir(root))
+        except OSError:
+            return
+        for e in entries:
+            try:
+                if not e.is_dir():
+                    continue
+            except OSError:
+                continue
+            if e.name.endswith('.slice') and depth < MAXDEPTH:
+                slices.append(e.path)
+                walk(e.path, depth + 1)
+
+    walk(CGROOT)
+    print('root   : %s' % CGROOT)
+    print('pattern: %s   maxdepth: %d' % (PATTERN, MAXDEPTH))
+    print('nested slices walked (%d):' % len(slices))
+    for sl in sorted(slices):
+        print('  %s' % sl)
+    if not slices:
+        print('  (none)')
+
+    paths = discover()
+    print('matches (%d):' % len(paths))
+    if not paths:
+        print('  no abagent cgroup is live this instant '
+              '(normal: these are oneshots, most of the time none is running)')
+        return 0
+    for path in sorted(paths):
+        try:
+            ino = os.stat(path).st_ino
+            with open(os.path.join(path, 'memory.peak')) as fh:
+                peak = int(fh.read().strip())
+        except (OSError, ValueError) as e:
+            print('  %s  UNREADABLE: %s' % (path, e))
+            continue
+        print('  %-70s ino=%-12d %7.1fM' % (path, ino, peak / 1048576.0))
+    return 0
+
+
+def main():
+    if '--once' in sys.argv:
+        return once()
+
+    signal.signal(signal.SIGTERM, _sigterm)
+    signal.signal(signal.SIGINT, _sigterm)
+    os.makedirs(OUTDIR, exist_ok=True)
+    path = os.path.join(OUTDIR, 'peaks.tsv')
+
+    # (unit, ino) -> [peak, samples]
+    tracked = {}
+    last_trim = 0.0
+    print('abagent-memwatch: polling %s/%s every %.1fs -> %s'
+          % (CGROOT, PATTERN, INTERVAL, path), flush=True)
+
+    while not _stop:
+        live = sweep()
+        for key, peak in live.items():
+            st = tracked.get(key)
+            if st is None:
+                tracked[key] = [peak, 1]
+            else:
+                # memory.peak is monotonic within one cgroup, so max() is
+                # belt-and-braces rather than load-bearing.
+                st[0] = max(st[0], peak)
+                st[1] += 1
+
+        ended = [k for k in tracked if k not in live]
+        rows = []
+        for key in ended:
+            peak, samples = tracked.pop(key)
+            rows.append(fmt(key[0], peak, samples))
+        rows_append(path, rows)
+
+        if time.time() - last_trim > 3600:
+            trim(path)
+            last_trim = time.time()
+
+        # Sleep in short slices so SIGTERM is answered promptly instead of
+        # after a whole interval.
+        slept = 0.0
+        while slept < INTERVAL and not _stop:
+            time.sleep(min(0.5, INTERVAL - slept))
+            slept += min(0.5, INTERVAL - slept)
+
+    # Anything still running is written out as partial and SAID to be partial:
+    # its peak is a real lower bound, but the run had not finished, so counting
+    # it as a completed run would overstate how many runs were sampled.
+    rows = [fmt(u, pk, n, 'partial:sampler-stopped')
+            for (u, _ino), (pk, n) in sorted(tracked.items())]
+    rows_append(path, rows)
+    print('abagent-memwatch: stopping, %d in-flight run(s) written as partial'
+          % len(rows), flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

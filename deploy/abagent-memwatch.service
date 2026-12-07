@@ -1,0 +1,47 @@
+[Unit]
+Description=abagent memory watch — samples every cycle's real memory peak
+Documentation=file:/usr/local/bin/abagent-memwatch
+After=network-online.target
+
+[Service]
+Type=simple
+User=abagent
+Group=abagent
+ExecStart=/usr/local/bin/abagent-memwatch
+Restart=always
+RestartSec=10
+
+# It reads four small sysfs files per live cgroup every 5s and sleeps the rest
+# of the time, so it must lose every race for the single vCPU. The box is
+# 1-vCPU and CPUWeight cannot fix that on its own -- but this genuinely has no
+# work to do, so yielding is all it needs.
+Nice=19
+CPUWeight=5
+IOWeight=5
+
+# No MemoryHigh here on purpose, for the reason the whole fleet lost it on
+# 2026-12-05: a soft limit makes the kernel throttle the cgroup in
+# mem_cgroup_handle_over_high until it can reclaim, and that wait can run long.
+# A watchdog that stalls instead of dying is worse than no watchdog.
+# MemoryMax is a hard ceiling: this holds a dict of live runs and nothing else,
+# so anything near 64M is a leak and being killed for it is the correct outcome.
+MemoryMax=64M
+MemoryAccounting=yes
+TasksMax=16
+
+# /var/lib/abagent-memwatch, created and chowned by systemd.
+StateDirectory=abagent-memwatch
+StateDirectoryMode=0755
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+# Deliberately NOT setting ProtectControlGroups or ProtectKernelTunables: both
+# remount parts of /sys, and the one thing this unit must be able to do is walk
+# /sys/fs/cgroup/system.slice. It runs unprivileged and the files are 0444, so
+# there is nothing to protect against here anyway.
+
+[Install]
+WantedBy=multi-user.target
