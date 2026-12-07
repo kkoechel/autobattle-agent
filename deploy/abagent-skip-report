@@ -66,6 +66,10 @@ OUTDIR = os.environ.get('ABAGENT_REPORT_DIR', '/var/log/abagent-skip-reports')
 MEMWATCH = os.environ.get('ABAGENT_MEMWATCH_DIR', '/var/lib/abagent-memwatch')
 KEEP = int(os.environ.get('ABAGENT_REPORT_KEEP', '90'))
 MEMORY_MAX_MB = 600  # MemoryMax=600M on every abagent unit
+# Warn at this % of MemoryMax. 80 is chosen because the worst figure on record
+# before the sampler existed was 435.8M = 73%, so 80 is the first level that is
+# not just "normal here".
+WARN_PCT = float(os.environ.get('ABAGENT_REPORT_WARN_PCT', '80'))
 
 UNITS = ['abagent', 'abagent-discover', 'abagent-explore', 'abagent-combo',
          'abagent-league-refine'] + \
@@ -214,6 +218,24 @@ def sampled_peaks(since_dt, now):
     return by_unit, ('%d partial row(s) in window' % partial) if partial else ''
 
 
+def record_start():
+    """When the sampler's record begins, so a coverage ratio is only printed
+    over a window the record actually spans."""
+    path = os.path.join(MEMWATCH, 'peaks.tsv')
+    try:
+        with open(path) as fh:
+            for ln in fh:
+                if ln.startswith(('ended_utc', '#')) or not ln.strip():
+                    continue
+                try:
+                    return datetime.datetime.strptime(ln.split('\t')[0], F)
+                except (ValueError, IndexError):
+                    continue
+    except OSError:
+        return None
+    return None
+
+
 def health_notes(since):
     """abagent-health's own verdict -- the point of that unit, and invisible to
     this report until 2026-12-07.
@@ -343,16 +365,38 @@ def window(title, since_dt, now, note=''):
             L.append('  %-14s n=%-3d max %.1fM  median %.1fM%s' %
                      (short(u), len(mb), max(mb), sorted(mb)[len(mb) // 2],
                       '   <-- OVER MemoryMax' if max(mb) >= MEMORY_MAX_MB else ''))
-        L.append('  worst %.1fM = %.0f%% of MemoryMax'
-                 % (worst_s, 100 * worst_s / MEMORY_MAX_MB))
-        if worst_s < MEMORY_MAX_MB:
+        pct = 100 * worst_s / MEMORY_MAX_MB
+        L.append('  worst %.1fM = %.0f%% of MemoryMax' % (worst_s, pct))
+        # A bare "nothing has crossed 600M yet" is true at 99% and reads as an
+        # all-clear, which is how 594.0M first got printed with no warning at
+        # all. Escalate on the APPROACH; crossing it is too late to be news.
+        if worst_s >= MEMORY_MAX_MB:
+            L.append('  *** OVER MemoryMax -- the cgroup hit its hard limit. Check')
+            L.append('  *** memory.events oom_kill and oom_group_kill for that unit.')
+        elif pct >= WARN_PCT:
+            L.append('  *** WARNING: within %.0f%% of MemoryMax. Over it the cgroup is'
+                     % (100 - pct))
+            L.append('  *** OOM-killed, which loses the cycle and its banked work.')
+            L.append('  *** NOTE memory.peak counts RECLAIMABLE page cache as well as')
+            L.append('  *** anonymous memory, so a high figure here is not by itself')
+            L.append('  *** an OOM risk. Check the anon/file split before acting.')
+        else:
             L.append('  the OOM path is still UNOBSERVED -- nothing has crossed %dM yet'
                      % MEMORY_MAX_MB)
         if note:
             L.append('  %s' % note)
         # Coverage, so a thin sample cannot pass for a quiet fleet. A run
         # shorter than the sampler's interval is missed by design.
-        if tot_fire:
+        # A coverage ratio is meaningless when the record does not span the
+        # window: the sampler started 2026-12-07 18:04 and the since-change
+        # window begins 12-04, which printed a true but useless "0%".
+        rec_start = record_start()
+        if rec_start and rec_start > since_dt:
+            L.append('  coverage not shown: the sampler record starts %s,'
+                     % rec_start.strftime(F))
+            L.append('  after this window opens. It spans %.1fh of the %.1fh.'
+                     % (max(0.0, hours(rec_start, now)), hours(since_dt, now)))
+        elif tot_fire:
             # Both sides of this ratio are SERIALISED units only. tot_fire comes
             # from the skip table, which excludes WATCH_UNITS, so counting their
             # sampled runs in the numerator would push coverage over 100%.
