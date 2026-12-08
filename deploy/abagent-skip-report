@@ -212,7 +212,17 @@ def sampled_peaks(since_dt, now):
                     continue
                 if len(f) > 5 and f[5].startswith('partial'):
                     partial += 1
-                by_unit.setdefault(f[1].replace('.service', ''), []).append(mb)
+                # Columns 6+ were added 2026-12-07; a row written before that
+                # has no anon or event data and must not be read as zero.
+                anon = evmax = evoom = None
+                if len(f) >= 12:
+                    try:
+                        anon = float(f[6])
+                        evmax, evoom = int(f[9]), int(f[10])
+                    except ValueError:
+                        anon = evmax = evoom = None
+                by_unit.setdefault(f[1].replace('.service', ''), []).append(
+                    (mb, anon, evmax, evoom))
     except OSError as e:
         return None, 'could not read %s: %s' % (path, e)
     return by_unit, ('%d partial row(s) in window' % partial) if partial else ''
@@ -357,32 +367,98 @@ def window(title, since_dt, now, note=''):
     elif not sampled:
         L.append('  no runs sampled in this window')
     else:
-        for u in sorted(sampled, key=lambda u: -max(sampled[u])):
-            mb = sampled[u]
+        ceiling, killed, unknown = {}, {}, {}
+        worst_anon = 0.0
+        for u in sorted(sampled, key=lambda u: -max(r[0] for r in sampled[u])):
+            rows = sampled[u]
+            mb = [r[0] for r in rows]
             if u in UNITS:          # see the coverage note below
                 n_sampled += len(mb)
             worst_s = max(worst_s, max(mb))
-            L.append('  %-14s n=%-3d max %.1fM  median %.1fM%s' %
+            anons = [r[1] for r in rows if r[1] is not None]
+            if anons:
+                worst_anon = max(worst_anon, max(anons))
+            # A row from before the event columns existed (2026-12-07) has
+            # evmax None. That is UNKNOWN, not zero, and must never be counted
+            # as evidence the cap was untouched -- the 600.0M abagent run is
+            # exactly such a row, and a live trace measured ev.max=13 on it.
+            unk = sum(1 for r in rows if r[2] is None)
+            if unk:
+                unknown[short(u)] = unk
+            hits = sum(1 for r in rows if r[2])
+            # NOT named `kills`: that is the module-level function this same
+            # function calls below, and binding the name here made it a local
+            # for the whole scope -> UnboundLocalError on the kill counting.
+            # py_compile and check_names.py both passed it; running it did not.
+            n_oom = sum(1 for r in rows if r[3])
+            if hits:
+                ceiling[short(u)] = hits
+            if n_oom:
+                killed[short(u)] = n_oom
+            L.append('  %-14s n=%-3d peak max %.1fM  median %.1fM%s%s' %
                      (short(u), len(mb), max(mb), sorted(mb)[len(mb) // 2],
-                      '   <-- OVER MemoryMax' if max(mb) >= MEMORY_MAX_MB else ''))
+                      '  anon max %.1fM' % max(anons) if anons else '',
+                      '   <-- AT/OVER MemoryMax' if max(mb) >= MEMORY_MAX_MB else ''))
+
+        # memory.events 'max' is the decisive signal and the reason the peak
+        # alone was not enough: it is nonzero exactly when the cgroup touched
+        # its hard limit and the kernel had to reclaim to hold the line. A
+        # cgroup at 99% of MemoryMax on reclaimable page cache is fine; one
+        # with ev.max set has been held back by force.
+        if killed:
+            L.append('')
+            L.append('  *** OOM KILLS: %s'
+                     % ', '.join('%s x%d' % kv for kv in sorted(killed.items())))
+            L.append('  *** A killed cycle banks NOTHING and loses its whole run.')
+        if ceiling:
+            L.append('')
+            L.append('  *** HIT MemoryMax (memory.events max nonzero): %s'
+                     % ', '.join('%s in %d run(s)' % kv
+                                 for kv in sorted(ceiling.items())))
+            L.append('  *** The kernel reclaimed to hold them under the cap. Not')
+            L.append('  *** fatal while enough is reclaimable page cache -- it is')
+            L.append('  *** fatal the moment the anon share grows instead.')
         pct = 100 * worst_s / MEMORY_MAX_MB
         L.append('  worst %.1fM = %.0f%% of MemoryMax' % (worst_s, pct))
         # A bare "nothing has crossed 600M yet" is true at 99% and reads as an
         # all-clear, which is how 594.0M first got printed with no warning at
         # all. Escalate on the APPROACH; crossing it is too late to be news.
-        if worst_s >= MEMORY_MAX_MB:
-            L.append('  *** OVER MemoryMax -- the cgroup hit its hard limit. Check')
-            L.append('  *** memory.events oom_kill and oom_group_kill for that unit.')
-        elif pct >= WARN_PCT:
-            L.append('  *** WARNING: within %.0f%% of MemoryMax. Over it the cgroup is'
-                     % (100 - pct))
-            L.append('  *** OOM-killed, which loses the cycle and its banked work.')
-            L.append('  *** NOTE memory.peak counts RECLAIMABLE page cache as well as')
-            L.append('  *** anonymous memory, so a high figure here is not by itself')
-            L.append('  *** an OOM risk. Check the anon/file split before acting.')
-        else:
-            L.append('  the OOM path is still UNOBSERVED -- nothing has crossed %dM yet'
-                     % MEMORY_MAX_MB)
+        # anon is the part that CANNOT be reclaimed, so it, not the peak, is
+        # the number that decides whether the cap is survivable. Note the two
+        # are separate high-waters sampled at different moments: do NOT add
+        # anon and file and compare the sum to the peak.
+        if worst_anon:
+            L.append('  worst ANON %.1fM = %.0f%% of MemoryMax (the non-reclaimable'
+                     % (worst_anon, 100 * worst_anon / MEMORY_MAX_MB))
+            L.append('  part; anon and file are separate maxima -- do not add them)')
+
+        if unknown:
+            L.append('')
+            L.append('  *** NO EVENT DATA for %d run(s): %s'
+                     % (sum(unknown.values()),
+                        ', '.join('%s x%d' % kv for kv in sorted(unknown.items()))))
+            L.append('  *** Those rows predate the event columns (2026-12-07), so')
+            L.append('  *** whether they hit MemoryMax is UNKNOWN, not zero. The')
+            L.append('  *** 600.0M abagent run is one of them and a live trace')
+            L.append('  *** measured memory.events max=13 on it.')
+
+        anon_pct = 100 * worst_anon / MEMORY_MAX_MB if worst_anon else 0
+        if not ceiling and not killed:
+            if anon_pct >= WARN_PCT:
+                L.append('')
+                L.append('  *** WARNING: anon reached %.0f%% of MemoryMax. No run with'
+                         % anon_pct)
+                L.append("  *** event data touched the cap, but anon cannot be")
+                L.append('  *** reclaimed, so headroom is MemoryMax minus anon:')
+                L.append('  *** %.0fM, not %.0fM.'
+                         % (MEMORY_MAX_MB - worst_anon, MEMORY_MAX_MB - worst_s))
+            elif pct >= WARN_PCT:
+                L.append('  within %.0f%% of MemoryMax on PEAK, but anon is only %.0f%%'
+                         % (100 - pct, anon_pct))
+                L.append('  of it and the rest is reclaimable cache: not an OOM risk.')
+            elif not unknown:
+                L.append('  no unit touched MemoryMax in this window (memory.events')
+                L.append("  'max' is 0 everywhere, which is the real all-clear)")
         if note:
             L.append('  %s' % note)
         # Coverage, so a thin sample cannot pass for a quiet fleet. A run

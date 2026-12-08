@@ -48,6 +48,32 @@ that ends and restarts between two polls is seen as two runs even though the
 unit name never changed and the peak only went up. Keying on the name would
 silently merge them and report one run with the larger peak.
 
+WHY memory.peak ALONE IS NOT ENOUGH, measured 2026-12-07. memory.peak is
+memory.current's high-water, and memory.current counts RECLAIMABLE page cache
+as well as anonymous memory. A cgroup sitting at 99% of MemoryMax on mostly
+cache is in no danger -- the kernel just reclaims. So the first version of this
+file recorded 594.0M for abagent against a 600M cap and could not say whether
+that mattered. It does: a live trace of the 19:06 cycle showed
+
+  19:17:53   cur  72.8M  peak 114.6M  anon  69.4M  file  2.8M  ev.max  0
+  19:18:03   cur 483.6M  peak 484.2M  anon 364.6M  file 119.6M  ev.max  0
+  19:18:13   cur 542.5M  peak 600.0M  anon 364.9M  file 174.8M  ev.max 13
+
+anon went 69M -> 365M in the last twenty seconds of a twelve-minute cycle,
+memory.peak reached EXACTLY MemoryMax, and memory.events 'max' fired 13 times
+-- the kernel hitting the hard ceiling and reclaiming to hold the line. It was
+not OOM-killed only because ~175M of that was reclaimable cache.
+
+So this now records the anon/file/swap high-water and the memory.events
+counters. 'max' is the signal that matters: it is nonzero exactly when the
+cgroup touched its hard limit, which no amount of staring at a peak can tell
+you. 'oom_kill' is nonzero when something actually died for it.
+
+  systemd did not log ANY memory figure for that run ("Consumed 10min 42.800s
+  CPU time."), and across twelve abagent cycles in twelve hours it logged one.
+  The most significant memory event on this box went unrecorded by the
+  mechanism the report used to depend on.
+
 WHAT IT CANNOT SEE. A run shorter than INTERVAL can fall entirely between two
 polls and is never recorded at all. That is accepted rather than fixed: short
 runs are small runs, and the thing worth catching is a cycle climbing toward
@@ -81,7 +107,10 @@ TRIMTO = int(os.environ.get('ABAGENT_MEMWATCH_TRIMTO', '40000'))
 # in-flight table for ever and only ever be written out as a partial row.
 SELF_UNIT = 'abagent-memwatch.service'
 
-HEADER = 'ended_utc\tunit\tpeak_bytes\tpeak_mb\tsamples\tnote\n'
+# Columns 0-5 are the original set and keep their positions; everything after
+# was added 2026-12-07 once memory.peak alone proved ambiguous. See WHY below.
+HEADER = ('ended_utc\tunit\tpeak_bytes\tpeak_mb\tsamples\tnote'
+          '\tanon_mb\tfile_mb\tswap_mb\tev_max\tev_oom\tev_oom_group\n')
 F = '%Y-%m-%d %H:%M:%S'
 
 _stop = False
@@ -133,22 +162,81 @@ def sweep():
         unit = os.path.basename(path)
         if unit == SELF_UNIT:
             continue
+        # ORDER MATTERS. memory.stat is read BEFORE memory.peak so that the
+        # peak reflects a moment at or after the anon reading, which makes
+        # anon <= current <= peak true by construction. Read the other way
+        # round, a cgroup allocating between the two reads yields an anon
+        # larger than the peak -- health reported anon 16.3M against peak
+        # 16.1M on 2026-12-08, a 0.2M read skew that looks exactly like a bug.
         try:
             ino = os.stat(path).st_ino
+            ex = extras(path)
             with open(os.path.join(path, 'memory.peak')) as fh:
                 peak = int(fh.read().strip())
         except (OSError, ValueError):
             continue
-        live[(unit, ino)] = peak
+        live[(unit, ino)] = (peak,) + ex
     return live
+
+
+def _read_kv(path, wanted):
+    """Pull named keys out of a cgroup flat-keyed file. Missing file or key
+    gives 0 rather than raising: the cgroup can vanish mid-read."""
+    out = dict.fromkeys(wanted, 0)
+    try:
+        with open(path) as fh:
+            for ln in fh:
+                k, _, v = ln.partition(' ')
+                if k in out:
+                    try:
+                        out[k] = int(v.strip())
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return out
+
+
+def extras(path):
+    """(anon, file, swap, ev_max, ev_oom, ev_oom_group) for one live cgroup.
+
+    ev_max is the one to watch: nonzero means the cgroup hit MemoryMax and the
+    kernel had to reclaim. The peak alone cannot distinguish that from a cgroup
+    holding harmless page cache.
+    """
+    st = _read_kv(os.path.join(path, 'memory.stat'), ('anon', 'file'))
+    ev = _read_kv(os.path.join(path, 'memory.events'),
+                  ('max', 'oom', 'oom_kill', 'oom_group_kill'))
+    swap = 0
+    try:
+        with open(os.path.join(path, 'memory.swap.current')) as fh:
+            swap = int(fh.read().strip())
+    except (OSError, ValueError):
+        pass
+    return (st['anon'], st['file'], swap,
+            ev['max'], ev['oom_kill'], ev['oom_group_kill'])
 
 
 def rows_append(path, rows):
     if not rows:
         return
     new = not os.path.exists(path)
+    first = ''
+    if not new:
+        try:
+            with open(path) as fh:
+                first = fh.readline()
+        except OSError:
+            first = ''
     with open(path, 'a') as fh:
-        if new:
+        if new or not first:
+            fh.write(HEADER)
+        elif first != HEADER:
+            # Columns were added 2026-12-07. Old rows keep their meaning and the
+            # change is marked where it happened, rather than reinterpreting a
+            # 6-field row under a 12-field header.
+            fh.write('# columns added %s: anon_mb file_mb swap_mb '
+                     'ev_max ev_oom ev_oom_group\n' % now_s())
             fh.write(HEADER)
         for r in rows:
             fh.write(r)
@@ -176,9 +264,14 @@ def trim(path):
     os.replace(tmp, path)
 
 
-def fmt(unit, peak, samples, note=''):
-    return '%s\t%s\t%d\t%.1f\t%d\t%s\n' % (
-        now_s(), unit, peak, peak / 1048576.0, samples, note)
+MB = 1048576.0
+
+
+def fmt(unit, st, note=''):
+    peak, samples, anon, fil, swap, evmax, evoom, evoomg = st
+    return ('%s\t%s\t%d\t%.1f\t%d\t%s\t%.1f\t%.1f\t%.1f\t%d\t%d\t%d\n'
+            % (now_s(), unit, peak, peak / MB, samples,
+               note, anon / MB, fil / MB, swap / MB, evmax, evoom, evoomg))
 
 
 def once():
@@ -229,7 +322,11 @@ def once():
         except (OSError, ValueError) as e:
             print('  %s  UNREADABLE: %s' % (path, e))
             continue
-        print('  %-70s ino=%-12d %7.1fM' % (path, ino, peak / 1048576.0))
+        an, fi, sw, evmax, evoom, evoomg = extras(path)
+        print('  %-58s ino=%-10d peak %7.1fM anon %7.1fM file %7.1fM '
+              'ev.max=%d oom=%d'
+              % (path.replace('/sys/fs/cgroup/', ''), ino, peak / MB,
+                 an / MB, fi / MB, evmax, evoom))
     return 0
 
 
@@ -250,21 +347,29 @@ def main():
 
     while not _stop:
         live = sweep()
-        for key, peak in live.items():
+        for key, vals in live.items():
+            peak, anon, fil, swap, evmax, evoom, evoomg = vals
             st = tracked.get(key)
             if st is None:
-                tracked[key] = [peak, 1]
+                # [peak, samples, anon, file, swap, ev_max, ev_oom, ev_oom_group]
+                tracked[key] = [peak, 1, anon, fil, swap, evmax, evoom, evoomg]
             else:
-                # memory.peak is monotonic within one cgroup, so max() is
-                # belt-and-braces rather than load-bearing.
+                # memory.peak is monotonic within one cgroup, so max() there is
+                # belt-and-braces. anon/file/swap are NOT monotonic -- they rise
+                # and fall -- so their high-water has to be carried by hand, and
+                # a run's real anon maximum is only as good as the sampling.
                 st[0] = max(st[0], peak)
                 st[1] += 1
+                st[2] = max(st[2], anon)
+                st[3] = max(st[3], fil)
+                st[4] = max(st[4], swap)
+                # The event counters are monotonic per cgroup; take the last.
+                st[5], st[6], st[7] = evmax, evoom, evoomg
 
         ended = [k for k in tracked if k not in live]
         rows = []
         for key in ended:
-            peak, samples = tracked.pop(key)
-            rows.append(fmt(key[0], peak, samples))
+            rows.append(fmt(key[0], tracked.pop(key)))
         rows_append(path, rows)
 
         if time.time() - last_trim > 3600:
@@ -281,8 +386,8 @@ def main():
     # Anything still running is written out as partial and SAID to be partial:
     # its peak is a real lower bound, but the run had not finished, so counting
     # it as a completed run would overstate how many runs were sampled.
-    rows = [fmt(u, pk, n, 'partial:sampler-stopped')
-            for (u, _ino), (pk, n) in sorted(tracked.items())]
+    rows = [fmt(u, st, 'partial:sampler-stopped')
+            for (u, _ino), st in sorted(tracked.items())]
     rows_append(path, rows)
     print('abagent-memwatch: stopping, %d in-flight run(s) written as partial'
           % len(rows), flush=True)

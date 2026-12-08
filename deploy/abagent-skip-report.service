@@ -24,7 +24,13 @@ TimeoutStartSec=600
 # the kernel throttle in mem_cgroup_handle_over_high until it can reclaim, which
 # on this box has meant stalling to the wall instead of failing. This process is
 # a few MB of Python either way.
-MemoryMax=200M
+# 200M here was my own mistake, measured 2026-12-08: this unit's own row read
+# peak=200.0M (exactly the cap) with memory.events max=125 and anon only 8.7M.
+# It reads the whole journal ~50 times a run and that page cache is charged to
+# its cgroup, so the kernel spent the run reclaiming to hold it under a limit
+# that was never protecting anything -- the anonymous footprint is under 10M.
+# Cache is reclaimable globally, so a larger ceiling costs nothing real.
+MemoryMax=512M
 
 NoNewPrivileges=yes
 PrivateTmp=yes
