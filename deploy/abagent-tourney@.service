@@ -20,6 +20,23 @@ ExecStart=/usr/bin/python3 -u -m abagent.cli --deck-id ${ABAGENT_DECK_ID} \
 # Three HTTP POSTs. Costs nothing, so it does not need to be niced below the
 # explorers -- but it must never be the reason a cycle misses its window.
 Nice=15
+
+# MemoryMax added 2026-12-08 (Ryan's call); see abagent-health.service for why
+# an uncapped unit on this box is the problem and why there is no MemoryHigh.
+#
+# MEASURED at 0.2s on a DRY RUN -- `tournaments` without --apply -- which is a
+# faithful proxy: it loads the same 1.7MB cards.json, fetches the same deck,
+# expands it and runs the same arenas.deck_fits pass over every slug, and skips
+# only api.register. Peak 24.4M, anon 22.4M, file 0.0M. That agrees exactly
+# with the 24.4M the sampler caught on a real timer-driven run of
+# abagent-tourney@ember, which is the independent corroboration.
+#
+# 256M is ~10x that. Note the instances do NOT go through abagent-serialise, so
+# they hold no lock slot and all ten can overlap: on 2026-12-08 they fired
+# between 18:53:16 and 18:54:57. Their real combined footprint is ~240M, and a
+# cap is a ceiling rather than a reservation, so 10 x 256M is not a claim on
+# 2.5G of a 1967M box -- but nothing bounds the SUM, only each instance.
+MemoryMax=256M
 # ONE validator call's wall cap, three quarters of the TimeoutStartSec below.
 # The harness stops a call that cannot end, names the deck and keeps the
 # payload; without that the whole unit is SIGKILLed at the wall with nothing

@@ -14,6 +14,33 @@ Environment=AB_API_KEY=unused
 # human noticing rather than by any signal; this is the signal.
 ExecStart=/usr/bin/python3 -u -m abagent.cli health --max-idle 3
 Nice=19
+
+# MemoryMax added 2026-12-08 (Ryan's call). Until then this unit, enginewatch
+# and every abagent-tourney@ instance had NO cap at all, and an uncapped unit
+# cannot be OOM-killed by its own cgroup -- it takes the BOX down instead, and
+# this box also serves live Reprisal, Ossuary, Mage Wars and Blind Wizards.
+#
+# MEASURED, not guessed: peak 17.2M, anon 16.8M, file 0.0M, sampled at 0.2s
+# intervals through abagent-memwatch while the real command ran. The figures
+# already in peaks.tsv (16.1M, 15.9M) were each a SINGLE 5s read -- a lower
+# bound of unknown tightness, not a maximum -- so they were not good enough to
+# set a cap from. 256M is ~15x the measured peak. It is deliberately generous:
+# the cost of a cap that is too tight is an OOM-killed health check, and a
+# missed health check is how eight abagent-health failures went unnoticed on
+# 2026-12-02. The cost of one that is merely loose is that a runaway is stopped
+# at 13% of RAM instead of 5%.
+#
+# No MemoryHigh, for the reason recorded at length in abagent.service: a soft
+# limit that cannot be satisfied means "throttle forever", and the whole fleet
+# lost MemoryHigh on 2026-12-04/05 because of it.
+#
+# Do NOT read systemd's own MemoryPeak property as a check on this. Measured
+# 2026-12-08: MemoryAccounting has been yes on every unit here all along, yet
+# the property is populated for abagent and abagent-combo and [not set] for
+# discover, bot@rook, league-refine and skip-report. It is the same ~0.5%
+# sample as the journal's "memory peak" clause, and for abagent it read 105.8M
+# against a sampled median of 490.1M. abagent-memwatch is the instrument.
+MemoryMax=256M
 ProtectSystem=strict
 ProtectHome=yes
 NoNewPrivileges=yes

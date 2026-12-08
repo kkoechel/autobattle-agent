@@ -70,8 +70,17 @@ leaving ~9 minutes before the next close.
 That droplet is **1 vCPU, 2GB, and 2GB of swap since 2026-12-04**, and it also
 serves live Reprisal, Ossuary, Mage Wars and Blind Wizards. So the unit uses
 `CPUWeight=20` (proportional — yields under contention, uses the idle core
-otherwise) rather than a hard `CPUQuota`, and a hard `MemoryMax`: **1G on
-`abagent` itself, 600M on the rest.**
+otherwise) rather than a hard `CPUQuota`, and a hard `MemoryMax` on **every**
+unit — nothing here is uncapped, because an uncapped unit cannot be OOM-killed
+by its own cgroup, it takes the box down instead:
+
+| units | cap | measured peak |
+|---|---|---|
+| `abagent` | 1G | median 490M, anon 479M |
+| bots, `explore`, `discover`, `combo`, `league-refine` | 600M | 66–130M |
+| `abagent-skip-report` | 512M | 200M, almost all journal page cache |
+| `abagent-health`, `abagent-tourney@*` | 256M | 17.2M / 24.4M |
+| `abagent-enginewatch`, `abagent-memwatch` | 64M | 2.2M / 6.1M |
 
 `MemoryHigh` is deliberately absent everywhere (dropped 2026-12-04/05). With no
 swap a soft limit that cannot be satisfied means "throttle forever", and one run
@@ -80,6 +89,21 @@ stalled 50 minutes in `mem_cgroup_handle_over_high` before its wall killed it.
 actually uses: a typical long cycle peaks near 490M with **~370M of that
 anonymous**, so real headroom is `MemoryMax - anon`, not `MemoryMax - peak`.
 Read a unit's cap from `systemctl show -p MemoryMax`, never from a constant.
+
+**Do not use systemd's own `MemoryPeak` property as a measurement.**
+`MemoryAccounting` is `yes` on every unit here, yet on 2026-12-08 the property
+was populated for `abagent` and `abagent-combo` and `[not set]` for `discover`,
+`bot@rook`, `league-refine` and `skip-report` — the same ~0.5% sample as the
+journal's `memory peak` clause. For `abagent` it read 105.8M against a sampled
+median of 490.1M. `abagent-memwatch` is the instrument; it reads `memory.peak`,
+`memory.stat`, `memory.events` and `memory.max` out of the live cgroup.
+
+A sub-second oneshot can be shorter than the sampler's poll, and then it leaves
+**no row at all**. That is a fact about the sampler, not about the unit. To
+measure one, run it under a transient unit with a trailing `sleep` — `memory.peak`
+is monotonic for the life of the cgroup, so holding the cgroup open preserves
+the high-water. A post-mortem read is impossible: systemd reaps the cgroup when
+the last process exits.
 
 ## Things that will bite you
 

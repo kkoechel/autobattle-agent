@@ -8,4 +8,24 @@ User=abagent
 Group=abagent
 WorkingDirectory=/opt/abagent
 Nice=19
+
+# MemoryMax added 2026-12-08 (Ryan's call); see abagent-health.service for why
+# an uncapped unit on this box is the problem and why there is no MemoryHigh.
+#
+# MEASURED at 0.2s: peak 2.2M, anon 0.2M, against a negative control of
+# `sh -c 'sleep 3'` in the same harness at 1.4M. So the script itself accounts
+# for about 0.8M: it runs the validator once for `--version` and writes two
+# small files. The 8.25MB validator binary barely faults in -- file stayed at
+# 0.0M -- so mapping it is not the exposure it looks like.
+#
+# This needed a trailing `sleep` to measure at all. The first probe produced NO
+# ROW for this unit, because the run is shorter than one 0.2s poll; that was a
+# statement about the sampler, not about the unit, and reading it as "no memory"
+# would have been the zero-result mistake. memory.peak is monotonic for the life
+# of the cgroup, so holding the cgroup open preserves the script's high-water.
+#
+# 64M is ~29x the measured peak and matches abagent-memwatch, the other unit
+# here that is permanently tiny. Even if the whole validator binary were faulted
+# in and charged, that is ~10M.
+MemoryMax=64M
 ExecStart=/opt/abagent/bin/engine_watch.sh
