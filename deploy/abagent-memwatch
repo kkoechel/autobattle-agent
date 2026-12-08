@@ -109,8 +109,14 @@ SELF_UNIT = 'abagent-memwatch.service'
 
 # Columns 0-5 are the original set and keep their positions; everything after
 # was added 2026-12-07 once memory.peak alone proved ambiguous. See WHY below.
+# cap_mb was added 2026-12-08, when abagent's MemoryMax moved from 600M to 1G.
+# Without it a row's ev_max -- "the kernel reclaimed to hold this under its
+# limit" -- is a verdict with no denominator, and the reader has no way to know
+# it was passed against a ceiling that no longer exists. 0 means uncapped
+# (memory.max = 'max'); a real cap is never 0, so the column stays numeric.
 HEADER = ('ended_utc\tunit\tpeak_bytes\tpeak_mb\tsamples\tnote'
-          '\tanon_mb\tfile_mb\tswap_mb\tev_max\tev_oom\tev_oom_group\n')
+          '\tanon_mb\tfile_mb\tswap_mb\tev_max\tev_oom\tev_oom_group'
+          '\tcap_mb\n')
 F = '%Y-%m-%d %H:%M:%S'
 
 _stop = False
@@ -198,7 +204,7 @@ def _read_kv(path, wanted):
 
 
 def extras(path):
-    """(anon, file, swap, ev_max, ev_oom, ev_oom_group) for one live cgroup.
+    """(anon, file, swap, ev_max, ev_oom, ev_oom_group, cap) for a live cgroup.
 
     ev_max is the one to watch: nonzero means the cgroup hit MemoryMax and the
     kernel had to reclaim. The peak alone cannot distinguish that from a cgroup
@@ -213,31 +219,72 @@ def extras(path):
             swap = int(fh.read().strip())
     except (OSError, ValueError):
         pass
+    # The cap in force for THIS cgroup at THIS moment, from the kernel rather
+    # than from a constant or from systemctl: it is the denominator ev_max was
+    # measured against, and it belongs in the row beside it. 'max' = uncapped.
+    cap = 0
+    try:
+        with open(os.path.join(path, 'memory.max')) as fh:
+            v = fh.read().strip()
+            cap = 0 if v == 'max' else int(v)
+    except (OSError, ValueError):
+        pass
     return (st['anon'], st['file'], swap,
-            ev['max'], ev['oom_kill'], ev['oom_group_kill'])
+            ev['max'], ev['oom_kill'], ev['oom_group_kill'], cap)
+
+
+# Set once the current HEADER is known to be the last header in the record, so
+# the schema marker is written at most once per schema per process.
+_hdr_written = False
+
+
+def last_header(path):
+    """The LAST header line in the record, or '' if there is none.
+
+    Deliberately not the FIRST line. Comparing HEADER against line 1 is what
+    this function replaces, and it was wrong in a way that only showed up in
+    the data: once columns were added on 2026-12-07, line 1 was the old
+    6-column header forever, so `first != HEADER` was true on EVERY append and
+    every batch of rows got its own marker and header. The live record ran to
+    448 marker lines and 449 headers against 924 data rows before anyone looked
+    at the file instead of the code -- a bug no self-check could see, because
+    each individual write was exactly what the code said it would be.
+    """
+    hdr = ''
+    try:
+        with open(path) as fh:
+            for ln in fh:
+                if ln.startswith('ended_utc'):
+                    hdr = ln
+    except OSError:
+        pass
+    return hdr
 
 
 def rows_append(path, rows):
+    global _hdr_written
     if not rows:
         return
-    new = not os.path.exists(path)
-    first = ''
-    if not new:
-        try:
-            with open(path) as fh:
-                first = fh.readline()
-        except OSError:
-            first = ''
     with open(path, 'a') as fh:
-        if new or not first:
-            fh.write(HEADER)
-        elif first != HEADER:
-            # Columns were added 2026-12-07. Old rows keep their meaning and the
-            # change is marked where it happened, rather than reinterpreting a
-            # 6-field row under a 12-field header.
-            fh.write('# columns added %s: anon_mb file_mb swap_mb '
-                     'ev_max ev_oom ev_oom_group\n' % now_s())
-            fh.write(HEADER)
+        if not _hdr_written:
+            # Read once per process, not once per batch: the header can only
+            # change when the binary does, and that means a restart.
+            prev = last_header(path)
+            if not prev:
+                fh.write(HEADER)
+            elif prev != HEADER:
+                # Old rows keep their meaning; the change is MARKED where it
+                # happened rather than reinterpreting a short row under a
+                # longer header. The marker names the new columns by diffing
+                # the headers, because the hand-written list that used to be
+                # here was already wrong the second time columns were added.
+                was = prev.rstrip('\n').split('\t')
+                added = [c for c in HEADER.rstrip('\n').split('\t')
+                         if c not in was]
+                fh.write('# columns added %s: %s\n'
+                         % (now_s(), ' '.join(added) or '(header reordered)'))
+                fh.write(HEADER)
+            _hdr_written = True
         for r in rows:
             fh.write(r)
         fh.flush()
@@ -253,7 +300,12 @@ def trim(path):
         return
     if len(lines) <= MAXROWS:
         return
-    head = lines[0] if lines and lines[0].startswith('ended_utc') else HEADER
+    # The CURRENT header, not lines[0]. lines[0] is the OLDEST header the file
+    # ever had, and writing it back put a 6-column header above 13-column rows
+    # -- the file's top line contradicting the rows beneath it. Any marker and
+    # header lines inside the kept rows stay where they are: they are the
+    # record of where each schema changed, and the reader goes by field count.
+    head = HEADER
     keep = [l for l in lines[1:] if l.strip()][-TRIMTO:]
     tmp = path + '.tmp'
     with open(tmp, 'w') as fh:
@@ -268,10 +320,12 @@ MB = 1048576.0
 
 
 def fmt(unit, st, note=''):
-    peak, samples, anon, fil, swap, evmax, evoom, evoomg = st
-    return ('%s\t%s\t%d\t%.1f\t%d\t%s\t%.1f\t%.1f\t%.1f\t%d\t%d\t%d\n'
+    peak, samples, anon, fil, swap, evmax, evoom, evoomg, cap = st
+    return ('%s\t%s\t%d\t%.1f\t%d\t%s\t%.1f\t%.1f\t%.1f\t%d\t%d\t%d'
+            '\t%.1f\n'
             % (now_s(), unit, peak, peak / MB, samples,
-               note, anon / MB, fil / MB, swap / MB, evmax, evoom, evoomg))
+               note, anon / MB, fil / MB, swap / MB, evmax, evoom, evoomg,
+               cap / MB))
 
 
 def once():
@@ -322,11 +376,12 @@ def once():
         except (OSError, ValueError) as e:
             print('  %s  UNREADABLE: %s' % (path, e))
             continue
-        an, fi, sw, evmax, evoom, evoomg = extras(path)
+        an, fi, sw, evmax, evoom, evoomg, cap = extras(path)
         print('  %-58s ino=%-10d peak %7.1fM anon %7.1fM file %7.1fM '
-              'ev.max=%d oom=%d'
+              'cap %s ev.max=%d oom=%d'
               % (path.replace('/sys/fs/cgroup/', ''), ino, peak / MB,
-                 an / MB, fi / MB, evmax, evoom))
+                 an / MB, fi / MB,
+                 '%.0fM' % (cap / MB) if cap else 'none', evmax, evoom))
     return 0
 
 
@@ -348,11 +403,13 @@ def main():
     while not _stop:
         live = sweep()
         for key, vals in live.items():
-            peak, anon, fil, swap, evmax, evoom, evoomg = vals
+            peak, anon, fil, swap, evmax, evoom, evoomg, cap = vals
             st = tracked.get(key)
             if st is None:
-                # [peak, samples, anon, file, swap, ev_max, ev_oom, ev_oom_group]
-                tracked[key] = [peak, 1, anon, fil, swap, evmax, evoom, evoomg]
+                # [peak, samples, anon, file, swap, ev_max, ev_oom,
+                #  ev_oom_group, cap]
+                tracked[key] = [peak, 1, anon, fil, swap, evmax, evoom, evoomg,
+                                cap]
             else:
                 # memory.peak is monotonic within one cgroup, so max() there is
                 # belt-and-braces. anon/file/swap are NOT monotonic -- they rise
@@ -365,6 +422,10 @@ def main():
                 st[4] = max(st[4], swap)
                 # The event counters are monotonic per cgroup; take the last.
                 st[5], st[6], st[7] = evmax, evoom, evoomg
+                # The cap can be changed under a running cgroup by a
+                # daemon-reload, so the LAST reading is the one that matters:
+                # it is the ceiling the run finished under.
+                st[8] = cap
 
         ended = [k for k in tracked if k not in live]
         rows = []

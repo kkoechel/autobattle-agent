@@ -65,7 +65,13 @@ BASELINE_36H = float(os.environ.get('ABAGENT_REPORT_BASELINE', '51.8'))
 OUTDIR = os.environ.get('ABAGENT_REPORT_DIR', '/var/log/abagent-skip-reports')
 MEMWATCH = os.environ.get('ABAGENT_MEMWATCH_DIR', '/var/lib/abagent-memwatch')
 KEEP = int(os.environ.get('ABAGENT_REPORT_KEEP', '90'))
-MEMORY_MAX_MB = 600  # MemoryMax=600M on every abagent unit
+# NOT one shared constant any more. abagent was raised to MemoryMax=1G on
+# 2026-12-08 while every other unit stayed at 600M, and a single number would
+# then have printed abagent's ordinary 490M run as 82% of a cap it no longer
+# has -- the same shape of error as reading a missing column as a zero. Asking
+# systemd per unit means this file cannot drift from the unit files again.
+# The fallback is used only if that query fails, and errs HIGH on the percentage.
+MEMORY_MAX_FALLBACK_MB = 600
 # Warn at this % of MemoryMax. 80 is chosen because the worst figure on record
 # before the sampler existed was 435.8M = 73%, so 80 is the first level that is
 # not just "normal here".
@@ -95,6 +101,34 @@ def jr(args):
     if p.returncode != 0:
         return None
     return p.stdout
+
+
+_CAPS = {}
+
+
+def cap_mb(unit):
+    """This unit's own effective MemoryMax in MB, asked of systemd. 0 = no cap.
+
+    Read from the live unit rather than from a constant here, because the two
+    went out of step the moment one unit's cap moved. A wrong cap does not
+    look like a bug: it looks like a percentage."""
+    if unit in _CAPS:
+        return _CAPS[unit]
+    name = unit if unit.endswith('.service') else unit + '.service'
+    mb = float(MEMORY_MAX_FALLBACK_MB)
+    p = subprocess.run(['systemctl', 'show', '-p', 'MemoryMax', '--value', name],
+                       capture_output=True, text=True)
+    if p.returncode == 0:
+        v = p.stdout.strip()
+        if v in ('infinity', ''):
+            mb = 0.0            # genuinely uncapped: say so, do not invent one
+        else:
+            try:
+                mb = int(v) / (1024.0 * 1024.0)
+            except ValueError:
+                pass            # keep the fallback
+    _CAPS[unit] = mb
+    return mb
 
 
 def counts(unit, since, until=None):
@@ -221,8 +255,20 @@ def sampled_peaks(since_dt, now):
                         evmax, evoom = int(f[9]), int(f[10])
                     except ValueError:
                         anon = evmax = evoom = None
+                # cap_mb (column 13) was added 2026-12-08. It is the row's own
+                # denominator: ev_max says "the kernel reclaimed to hold this
+                # under its limit", and which limit that was stops being
+                # obvious the moment a cap moves. None = unrecorded (an older
+                # row); 0.0 = the cgroup genuinely had no cap. They are
+                # different facts and are kept apart.
+                rowcap = None
+                if len(f) >= 13:
+                    try:
+                        rowcap = float(f[12])
+                    except ValueError:
+                        rowcap = None
                 by_unit.setdefault(f[1].replace('.service', ''), []).append(
-                    (mb, anon, evmax, evoom))
+                    (mb, anon, evmax, evoom, rowcap))
     except OSError as e:
         return None, 'could not read %s: %s' % (path, e)
     return by_unit, ('%d partial row(s) in window' % partial) if partial else ''
@@ -355,9 +401,12 @@ def window(title, since_dt, now, note=''):
 
     # --- memory, sampled: the primary figure -------------------------------
     L.append('')
-    L.append('MEMORY PEAKS, sampled per run by abagent-memwatch (MemoryMax=%dM):'
-             % MEMORY_MAX_MB)
+    L.append('MEMORY PEAKS, sampled per run by abagent-memwatch'
+             ' (MemoryMax differs per unit; each line carries its own):')
     worst_s = 0.0
+    # Set only where a cap is known. Empty means "no percentage to quote", and
+    # the headline falls back to the bare megabytes rather than inventing one.
+    peak_desc = ''
     sampled, note = sampled_peaks(since_dt, now)
     n_sampled = 0
     if sampled is None:
@@ -367,17 +416,33 @@ def window(title, since_dt, now, note=''):
     elif not sampled:
         L.append('  no runs sampled in this window')
     else:
-        ceiling, killed, unknown = {}, {}, {}
+        ceiling, killed, unknown, uncapped, was_capped = {}, {}, {}, {}, {}
         worst_anon = 0.0
+        # With per-unit caps the worst ABSOLUTE figure is no longer the worst
+        # figure: 700M under a 1G cap has more room left than 500M under 600M.
+        # So the verdict ranks by share of each unit's own cap. NOT named
+        # `worst`/`worst_s`: both are already live names in this function and
+        # are returned from it -- the same shadowing that made `kills` a local.
+        top_peak = {'pct': 0.0, 'mb': 0.0, 'unit': '', 'cap': 0.0}
+        top_anon = {'pct': 0.0, 'mb': 0.0, 'unit': '', 'cap': 0.0}
         for u in sorted(sampled, key=lambda u: -max(r[0] for r in sampled[u])):
             rows = sampled[u]
             mb = [r[0] for r in rows]
             if u in UNITS:          # see the coverage note below
                 n_sampled += len(mb)
             worst_s = max(worst_s, max(mb))
+            cap = cap_mb(u)
+            if not cap:
+                uncapped[short(u)] = max(mb)
+            if cap and 100 * max(mb) / cap > top_peak['pct']:
+                top_peak = {'pct': 100 * max(mb) / cap, 'mb': max(mb),
+                            'unit': short(u), 'cap': cap}
             anons = [r[1] for r in rows if r[1] is not None]
             if anons:
                 worst_anon = max(worst_anon, max(anons))
+                if cap and 100 * max(anons) / cap > top_anon['pct']:
+                    top_anon = {'pct': 100 * max(anons) / cap, 'mb': max(anons),
+                                'unit': short(u), 'cap': cap}
             # A row from before the event columns existed (2026-12-07) has
             # evmax None. That is UNKNOWN, not zero, and must never be counted
             # as evidence the cap was untouched -- the 600.0M abagent run is
@@ -385,7 +450,23 @@ def window(title, since_dt, now, note=''):
             unk = sum(1 for r in rows if r[2] is None)
             if unk:
                 unknown[short(u)] = unk
-            hits = sum(1 for r in rows if r[2])
+            # ev_max is a verdict about the cap in force WHEN THE ROW WAS
+            # SAMPLED, and caps move: abagent went 600M -> 1G on 2026-12-08.
+            # Those 600M hits did not un-happen, but they are history rather
+            # than a live warning, and left together they would alarm forever
+            # against a ceiling that no longer exists. Rows now carry cap_mb;
+            # for older rows the inference is sound anyway, because the kernel
+            # only reclaims AT the limit, so a row with ev_max set peaked
+            # essentially at its own cap.
+            hits = 0
+            for r in rows:
+                if not r[2]:
+                    continue
+                rowcap = r[4] or r[0]
+                if cap and rowcap < cap * 0.95:
+                    was_capped[short(u)] = was_capped.get(short(u), 0) + 1
+                else:
+                    hits += 1
             # NOT named `kills`: that is the module-level function this same
             # function calls below, and binding the name here made it a local
             # for the whole scope -> UnboundLocalError on the kill counting.
@@ -395,10 +476,11 @@ def window(title, since_dt, now, note=''):
                 ceiling[short(u)] = hits
             if n_oom:
                 killed[short(u)] = n_oom
-            L.append('  %-14s n=%-3d peak max %.1fM  median %.1fM%s%s' %
+            L.append('  %-14s n=%-3d peak max %.1fM  median %.1fM%s  cap %s%s' %
                      (short(u), len(mb), max(mb), sorted(mb)[len(mb) // 2],
                       '  anon max %.1fM' % max(anons) if anons else '',
-                      '   <-- AT/OVER MemoryMax' if max(mb) >= MEMORY_MAX_MB else ''))
+                      '%.0fM' % cap if cap else 'NONE',
+                      '   <-- AT/OVER MemoryMax' if cap and max(mb) >= cap else ''))
 
         # memory.events 'max' is the decisive signal and the reason the peak
         # alone was not enough: it is nonzero exactly when the cgroup touched
@@ -418,8 +500,17 @@ def window(title, since_dt, now, note=''):
             L.append('  *** The kernel reclaimed to hold them under the cap. Not')
             L.append('  *** fatal while enough is reclaimable page cache -- it is')
             L.append('  *** fatal the moment the anon share grows instead.')
-        pct = 100 * worst_s / MEMORY_MAX_MB
-        L.append('  worst %.1fM = %.0f%% of MemoryMax' % (worst_s, pct))
+        pct = top_peak['pct']
+        if top_peak['unit']:
+            L.append('  worst %.1fM = %.0f%% of its own MemoryMax: %s, cap %.0fM'
+                     % (top_peak['mb'], pct, top_peak['unit'], top_peak['cap']))
+            peak_desc = ('%.1fM = %.0f%% of %s cap %.0fM'
+                         % (top_peak['mb'], pct, top_peak['unit'],
+                            top_peak['cap']))
+        else:
+            L.append('  worst %.1fM, but no unit reports a MemoryMax, so there'
+                     % worst_s)
+            L.append('  is no percentage to give. Check the unit files.')
         # A bare "nothing has crossed 600M yet" is true at 99% and reads as an
         # all-clear, which is how 594.0M first got printed with no warning at
         # all. Escalate on the APPROACH; crossing it is too late to be news.
@@ -427,22 +518,45 @@ def window(title, since_dt, now, note=''):
         # the number that decides whether the cap is survivable. Note the two
         # are separate high-waters sampled at different moments: do NOT add
         # anon and file and compare the sum to the peak.
-        if worst_anon:
-            L.append('  worst ANON %.1fM = %.0f%% of MemoryMax (the non-reclaimable'
-                     % (worst_anon, 100 * worst_anon / MEMORY_MAX_MB))
-            L.append('  part; anon and file are separate maxima -- do not add them)')
+        if top_anon['unit']:
+            L.append('  worst ANON %.1fM = %.0f%% of %s cap %.0fM. Anon is the'
+                     % (top_anon['mb'], top_anon['pct'], top_anon['unit'],
+                        top_anon['cap']))
+            L.append('  non-reclaimable part, and anon and file are separate')
+            L.append('  high-waters sampled at different moments: never add them.')
+
+        if was_capped:
+            L.append('')
+            L.append('  %s hit a SMALLER cap than the one in force now: %s.'
+                     % ('Earlier runs' if len(was_capped) > 1 else 'An earlier run',
+                        ', '.join('%s x%d' % kv for kv in sorted(was_capped.items()))))
+            L.append('  Those reclaim events are real and are not counted as')
+            L.append('  live warnings, because the ceiling they hit is gone.')
+            L.append('  They will age out of the window on their own.')
+
+        if uncapped:
+            L.append('')
+            L.append('  NOTE: no MemoryMax at all on %s, so they carry no'
+                     % ', '.join('%s (worst %.1fM)' % kv
+                                 for kv in sorted(uncapped.items())))
+            L.append('  percentage above and no cap warning can fire for them.')
+            L.append('  An uncapped unit cannot be OOM-killed by its own cgroup;')
+            L.append('  it takes the BOX down instead. Until 2026-12-08 the one')
+            L.append('  shared 600M constant reported these against a cap they')
+            L.append('  have never had, which is why this note exists.')
 
         if unknown:
             L.append('')
             L.append('  *** NO EVENT DATA for %d run(s): %s'
                      % (sum(unknown.values()),
                         ', '.join('%s x%d' % kv for kv in sorted(unknown.items()))))
-            L.append('  *** Those rows predate the event columns (2026-12-07), so')
-            L.append('  *** whether they hit MemoryMax is UNKNOWN, not zero. The')
-            L.append('  *** 600.0M abagent run is one of them and a live trace')
-            L.append('  *** measured memory.events max=13 on it.')
+            L.append('  *** Those rows predate the event columns (2026-12-07),')
+            L.append('  *** so whether they hit their cap is UNKNOWN, not zero.')
+            L.append('  *** The 600.0M abagent run is one of them; a live trace')
+            L.append('  *** measured memory.events max=13 on it, against the')
+            L.append('  *** 600M cap it ran under before 2026-12-08.')
 
-        anon_pct = 100 * worst_anon / MEMORY_MAX_MB if worst_anon else 0
+        anon_pct = top_anon['pct']
         if not ceiling and not killed:
             if anon_pct >= WARN_PCT:
                 L.append('')
@@ -450,8 +564,10 @@ def window(title, since_dt, now, note=''):
                          % anon_pct)
                 L.append("  *** event data touched the cap, but anon cannot be")
                 L.append('  *** reclaimed, so headroom is MemoryMax minus anon:')
-                L.append('  *** %.0fM, not %.0fM.'
-                         % (MEMORY_MAX_MB - worst_anon, MEMORY_MAX_MB - worst_s))
+                L.append('  *** %.0fM on %s, not %.0fM.'
+                         % (top_anon['cap'] - top_anon['mb'], top_anon['unit'],
+                            (top_peak['cap'] - top_peak['mb'])
+                            if top_peak['cap'] else 0))
             elif pct >= WARN_PCT:
                 L.append('  within %.0f%% of MemoryMax on PEAK, but anon is only %.0f%%'
                          % (100 - pct, anon_pct))
@@ -493,9 +609,10 @@ def window(title, since_dt, now, note=''):
             continue
         found = True
         worst = max(worst, max(mb))
+        u_cap = cap_mb(u)
         L.append('  %-14s n=%-3d max %.1fM%s' %
                  (short(u), len(mb), max(mb),
-                  '   <-- OVER MemoryMax' if max(mb) >= MEMORY_MAX_MB else ''))
+                  '   <-- OVER MemoryMax' if u_cap and max(mb) >= u_cap else ''))
     if not found:
         L.append('  none logged by systemd in this window (expected; see above)')
     if found and worst_s and worst > worst_s:
@@ -508,7 +625,7 @@ def window(title, since_dt, now, note=''):
         L.append('JOURNAL READ FAILED for: %s' % ', '.join(sorted(set(broken))))
         L.append('Those units contribute 0 to every figure above, which is NOT the same')
         L.append('as them being quiet. Do not read this report as clean until this is empty.')
-    return L, rate, tot_sk, tot_k, worst, worst_s
+    return L, rate, tot_sk, tot_k, worst, worst_s, peak_desc
 
 
 def main():
@@ -524,12 +641,12 @@ def main():
     out.append('A wall kill is a cycle SIGTERMed at TimeoutStartSec, which banks nothing')
     out.append('and holds its slot for the whole wall -- far more costly than a skip.')
 
-    rolling, r_rate, r_sk, r_k, r_worst, r_worst_s = window(
+    rolling, r_rate, r_sk, r_k, r_worst, r_worst_s, r_peak_desc = window(
         'ROLLING LAST 36 HOURS', now - datetime.timedelta(hours=36), now,
         '(the comparable unit: baselines are per-36h)')
     out += rolling
 
-    since_change, c_rate, c_sk, c_k, c_worst, c_worst_s = window(
+    since_change, c_rate, c_sk, c_k, c_worst, c_worst_s, _ = window(
         'SINCE THE 2026-12-04 22:43 CHANGE (swap added, MemoryHigh dropped)',
         change, now,
         '(cumulative; a longer window here is a BETTER one)')
@@ -615,9 +732,11 @@ def main():
     # Journal-visible one-liner, so `journalctl -u abagent-skip-report` is enough
     # for a glance without opening the file.
     print('36h: %d skips (%.1f/36h, %.0f%% of the %.1f baseline), %d wall kills, '
-          'sampled peak %.1fM of %dM | since 12-04 22:43: %d skips, %d wall kills | %s'
+          'sampled peak %s | since 12-04 22:43: %d skips, %d wall kills | %s'
           % (r_sk, r_rate, 100 * r_rate / BASELINE_36H if BASELINE_36H else 0,
-             BASELINE_36H, r_k, r_worst_s or r_worst, MEMORY_MAX_MB, c_sk, c_k, path))
+             BASELINE_36H, r_k,
+             r_peak_desc or '%.1fM (cap unknown)' % (r_worst_s or r_worst),
+             c_sk, c_k, path))
     return 0
 
 

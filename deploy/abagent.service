@@ -125,7 +125,7 @@ IOWeight=20
 # Five runs died that way in one day and 13 of 22 ran over 30 minutes.
 # A soft limit that cannot be satisfied is worse than no limit: the run is
 # lost either way, but this way it holds a serialise slot for 50 minutes.
-# MemoryMax still bounds it -- over 600M it is OOM-killed promptly, which
+# MemoryMax still bounds it -- over the cap it is OOM-killed promptly, which
 # frees the slot. The validator itself peaks around 17MB; this is the Python.
 #
 # PROVEN ON THE LIVE HANG: the deadlocked run of 22:06 was in state D at
@@ -136,7 +136,24 @@ IOWeight=20
 # units lost MemoryHigh too on 2026-12-05 (Ryan's call), for the same
 # reason: none had been measured over 400M, so the cap could only ever
 # fire as this failure mode rather than as a useful brake.
-MemoryMax=600M
+#
+# RAISED TO 1G on 2026-12-08 (Ryan's call), on the first real measurements of
+# this unit rather than systemd's ~0.5% sample of "memory peak" log lines.
+# abagent-memwatch traced 26 runs: peak median 490.1M, peak max 600.0M, anon
+# max 478.7M -- a typical long cycle sits at ~490M peak with ~370M ANONYMOUS.
+# Anon cannot be reclaimed, so real headroom was MemoryMax - anon ~= 227M and
+# not the ~110M the peak alone suggested, and the 19:18 run on 2026-12-08 hit
+# exactly 600.0M with memory.events max=13 -- the kernel was already reclaiming
+# to hold the line. Nothing has ever been OOM-killed here (oom_kill is 0 on
+# every row), so this raises a ceiling that was CLOSE, not one that was failing.
+#
+# A cap is a ceiling, not a reservation, so this does not change what the unit
+# uses. It does raise the worst case the box can be asked to carry: serialise
+# allows TWO slots, so two concurrent runs can now claim 1G + 600M against
+# 1967M of RAM (plus the 2G of swap added 2026-12-04). Accepted because the
+# measured median is 490M and the second slot is rarely abagent itself.
+# The other units stay at 600M on purpose: none has been measured near it.
+MemoryMax=1G
 
 # Only needs its own tree and the network.
 NoNewPrivileges=yes

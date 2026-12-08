@@ -67,11 +67,19 @@ deck.
 on a systemd timer at `*:06/10` — just after Standard finalizes at ~:05:41,
 leaving ~9 minutes before the next close.
 
-That droplet is **1 vCPU, 2GB, no swap**, and it also serves live Reprisal,
-Ossuary, Mage Wars and Blind Wizards. So the unit uses `CPUWeight=20`
-(proportional — yields under contention, uses the idle core otherwise) rather
-than a hard `CPUQuota`, and sets `MemoryMax=600M`, because with no swap an
-unbounded process is an OOM rather than a slowdown.
+That droplet is **1 vCPU, 2GB, and 2GB of swap since 2026-12-04**, and it also
+serves live Reprisal, Ossuary, Mage Wars and Blind Wizards. So the unit uses
+`CPUWeight=20` (proportional — yields under contention, uses the idle core
+otherwise) rather than a hard `CPUQuota`, and a hard `MemoryMax`: **1G on
+`abagent` itself, 600M on the rest.**
+
+`MemoryHigh` is deliberately absent everywhere (dropped 2026-12-04/05). With no
+swap a soft limit that cannot be satisfied means "throttle forever", and one run
+stalled 50 minutes in `mem_cgroup_handle_over_high` before its wall killed it.
+`abagent` went to 1G on 2026-12-08 once `abagent-memwatch` measured what it
+actually uses: a typical long cycle peaks near 490M with **~370M of that
+anonymous**, so real headroom is `MemoryMax - anon`, not `MemoryMax - peak`.
+Read a unit's cap from `systemctl show -p MemoryMax`, never from a constant.
 
 ## Things that will bite you
 
