@@ -105,6 +105,16 @@ is monotonic for the life of the cgroup, so holding the cgroup open preserves
 the high-water. A post-mortem read is impossible: systemd reaps the cgroup when
 the last process exits.
 
+The record itself, `/var/lib/abagent-memwatch/peaks.tsv`, carries three schemas:
+6 columns before 2026-12-07, 12 after it, and 13 since `cap_mb` was added on
+2026-12-08. A `# columns added ...` marker sits at each boundary, and both
+readers in `abagent-skip-report` go by **field count**, never by position, so a
+row is read against the columns it actually has. On 2026-12-09 the record was
+tidied: 448 duplicate marker+header pairs — one per append batch, from the
+first-line comparison bug fixed in 66326f3 — came out, and no data row was
+touched (767 rows before and after, same sha256 over the rows). The original is
+kept beside it as `peaks.tsv.bak-20261209T150220Z`.
+
 ## Things that will bite you
 
 - **`is_valid` is not legality.** It means 90–100 cards, nothing more.
