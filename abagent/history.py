@@ -23,6 +23,10 @@ What the API gives us: GET /results pages our own cohorts, GET
 in, and GET /decks/{id}/public resolves any deck id -- not only ours -- to its
 card list and battle plan. Together that is a real historical corpus, and it
 accumulates on its own for as long as the agent keeps entering cohorts.
+
+What is held LOCALLY is bounded (KEEP_COHORTS); the corpus on the server is
+not, and GET /results re-enumerates the ids, so a pruned local store costs
+requests to rebuild rather than losing the data.
 """
 from __future__ import annotations
 
@@ -74,13 +78,47 @@ class DeckRecord:
                 / (n + self.PRIOR_WEIGHT))
 
 
+# How many cohorts the store keeps on disk. 10x the deepest window any
+# consumer asks for (deck_records(window=24), at both call sites), which leaves
+# room to widen that window without touching retention.
+#
+# This exists because nothing used to drop anything. `fetch` was store =
+# dict(cached), add, return, and --history-cohorts (60) caps the FETCH, not the
+# store -- its help text said "keep", which is how it read as a cap for months.
+# By 2026-12-09 history_pure.json was 124.8 MiB holding 6,363 cohorts and
+# growing 111 a day (2.3 MB/day), and every cycle json.loads the whole file and
+# writes the whole file back, so the cgroup was charged for TWO copies: file
+# cache of 219-231M against an ordinary 123M, which is what pushed abagent's
+# peak to 619.7M and pinned it at exactly 600.0M against its old cap on 12-08.
+#
+# Pruning is recoverable. GET /results/{cohort_id} still serves any cohort we
+# played and GET /results re-enumerates the ids, so this drops a local cache,
+# not the only copy of anything.
+KEEP_COHORTS = 240
+
+
+def _recency(store: dict, cid: str):
+    """Sort key, newest first under reverse=True.
+
+    closes_at is an ISO string from GET /results and sorts correctly as text.
+    The cohort id breaks ties and stands in if closes_at is ever missing: a row
+    with no closes_at would already crash deck_records, which sorts on it
+    directly, so such a row is the first thing worth dropping.
+    """
+    c = store[cid]
+    return (c.get("closes_at") or "", int(cid) if cid.isdigit() else 0)
+
+
 def fetch(api, arena: str, want: int, cached: dict | None = None,
-          log=print) -> dict:
+          log=print, keep: int = KEEP_COHORTS) -> dict:
     """Standings for the most recent `want` cohorts we played in.
 
     Incremental: cohorts already in `cached` are never re-fetched. GETs are
     not rate limited, but a hundred of them per cycle for data that cannot
     change is still rude.
+
+    The returned store holds at most `keep` cohorts, newest first. `keep=0`
+    means no limit, which is what this did until 2026-12-09.
     """
     store = dict(cached or {})
     have = set(store)
@@ -109,6 +147,31 @@ def fetch(api, arena: str, want: int, cached: dict | None = None,
         fetched += 1
     if fetched:
         log(f"history: +{fetched} cohorts ({len(store)} held)")
+
+    return prune(store, keep, want, log)
+
+
+def prune(store: dict, keep: int, want: int = 0, log=print) -> dict:
+    """Keep the newest `keep` cohorts, dropping the rest. Mutates and returns.
+
+    Its own function, not three lines inside fetch, so the claim that pruning
+    changes no verdict can be TESTED against the real 6,363-cohort store
+    instead of asserted in a comment. `keep=0` means no limit.
+    """
+    # NEVER prune below what the next fetch will ask for again. Pruning to
+    # fewer than `want` would drop cohorts that are still inside the window
+    # GET /results pages, so the next cycle would re-download exactly what this
+    # one threw away, every hour, for ever -- a cap that costs requests and
+    # saves nothing. Enforced here rather than documented, so raising
+    # --history-cohorts past --history-keep cannot quietly start that.
+    floor = max(keep, want) if keep else 0
+    if floor and len(store) > floor:
+        order = sorted(store, key=lambda cid: _recency(store, cid),
+                       reverse=True)
+        for cid in order[floor:]:
+            del store[cid]
+        log(f"history: pruned to the newest {len(store)} cohorts "
+            f"(dropped {len(order) - floor})")
     return store
 
 

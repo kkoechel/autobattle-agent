@@ -1625,7 +1625,8 @@ def cmd_cycle(args, api: Api) -> int:
                 and time.time() < deadline + args.rebase_grace):
             try:
                 store = history.fetch(api, args.arena, args.history_cohorts,
-                                      _load_or("history_%s.json" % args.arena))
+                                      _load_or("history_%s.json" % args.arena),
+                                      keep=args.history_keep)
                 _save(f"history_{args.arena}.json", store)
             except Exception as e:
                 print(f"cycle: history unavailable ({e.__class__.__name__})")
@@ -3964,7 +3965,12 @@ def main(argv=None) -> int:
     y.add_argument("--focus", type=int, default=6,
                    help="how many costly matchups the counter round targets")
     y.add_argument("--history-cohorts", type=int, default=60,
-                   help="cohorts of standings to keep for judging decks")
+                   help="most recent cohorts to FETCH each cycle; this is not "
+                        "retention, see --history-keep")
+    y.add_argument("--history-keep", type=int, default=history.KEEP_COHORTS,
+                   help="cohorts the store keeps on disk, newest first "
+                        "(0 = unlimited, which grew it to 124.8 MiB by 12-09); "
+                        "never pruned below --history-cohorts")
     y.add_argument("--rebase-min", type=float, default=3.0,
                    help="wins a field deck must beat ours by to re-base")
     y.add_argument("--rebase-grace", type=int, default=600,
